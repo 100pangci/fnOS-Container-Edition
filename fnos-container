@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+"""Repository-local launcher for fnos-container."""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "src"))
+
+from fnos_container.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main())

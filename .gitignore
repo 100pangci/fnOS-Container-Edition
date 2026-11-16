@@ -1,0 +1,86 @@
+# ============================================================
+# fnOS-Container-Edition .gitignore
+# 本仓库只存放原创代码、构建工具、配置模板与文档。
+# 严禁提交任何 fnOS 专有二进制、RootFS、系统镜像或含其内容的 OCI 镜像。
+# ============================================================
+
+# --- 官方镜像与系统载荷 ---
+*.iso
+*.img
+*.raw
+*.qcow2
+*.ova
+*.vmdk
+*.vdi
+*.wic
+*.squashfs
+*.sfs
+*.erofs
+*.deb
+*.rpm
+*.apk
+*.fpk
+trimfs*
+fnos*.tgz
+*.tar.gz
+*.tar.xz
+*.tar.zst
+*.tar.bz2
+*.zip
+
+# --- 提取/构建工作区 ---
+.work/
+work/
+workdir/
+rootfs/
+build-root/
+output/
+out/
+dist/
+artifacts/
+cache/
+.iso-extract/
+
+# --- OCI 镜像与归档 ---
+*.oci
+*.oci.tar
+oci-*/
+podman-archive/
+docker-archive/
+
+# --- 本地配置与机密 ---
+.env
+.env.*
+*.local.toml
+secrets/
+*.pem
+*.key
+id_rsa*
+
+# --- 运行时数据 ---
+vol1/
+data/
+logs/
+*.log
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# --- Node ---
+node_modules/
+npm-debug.log*
+
+# --- 编辑器/系统 ---
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fnos-container"
+version = "0.1.0"
+description = "Run the official fnOS userspace as an OCI container without a virtual machine"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "TBD"}
+authors = [{name = "fnOS-Container contributors"}]
+dependencies = []
+
+[project.scripts]
+fnos-container = "fnos_container.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

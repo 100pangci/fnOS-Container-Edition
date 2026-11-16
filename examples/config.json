@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "image": "localhost/fnos-rootfs:1.2.1000",
+  "container_name": "fnos",
+  "hostname": "fnos",
+  "http_port": 5666,
+  "https_port": 5667,
+  "data_dir": "/home/your-user/.local/share/fnos-container",
+  "runtime": null,
+  "extra_ports": [],
+  "persist_postgres": true,
+  "persist_trim_etc": true,
+  "persist_trim_var": true,
+  "persist_trim_logs": true,
+  "persist_docker": false,
+  "selinux_relabel": true,
+  "ulimit_core_zero": true,
+  "media_mounts": [],
+  "storage_mode": "none",
+  "loop_device": "",
+  "loop_allow_sys_admin": false
+}

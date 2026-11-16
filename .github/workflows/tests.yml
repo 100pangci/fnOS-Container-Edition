@@ -1,0 +1,33 @@
+name: unit-tests
+
+# These jobs exercise CLI/config/ISO parsing only.  They do not download or
+# contain fnOS images, and they do not replace real container runtime tests.
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - debian:12
+          - ubuntu:24.04
+          - fedora:latest
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure Python 3
+        run: |
+          if ! command -v python3 >/dev/null 2>&1; then
+            if command -v apt-get >/dev/null 2>&1; then
+              apt-get update && apt-get install -y python3
+            else
+              dnf install -y python3
+            fi
+          fi
+          python3 --version
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
