@@ -212,8 +212,11 @@ fnOS 的存储服务假定卷由内核块设备、分区、文件系统和 `moun
   携带 `volumeID`；
 - 后端包含 `VOLUME_UNAVAILABLE`、`ensureFreeSpace`、`/var/apps/<app>`、
   `/usr/local/apps/@appcenter/<app>` 等路径与错误码；
-- 因此 FPK 安装需要可用的 fnOS 存储卷；飞牛相册/影视作为应用中心应用，同样
-  受该限制。
+- 安装请求结构体要求 `VolumeID int`，后端调用 `ensureFreeSpace`；远程挂载的
+  storage id 以 `cloud_%d` 形式出现，不是本地 VolumeID。静态证据表明远程挂载
+  不能替代本地卷作为应用安装目标；
+- 因此 FPK 安装需要可用的本地 fnOS 存储卷；飞牛相册/影视作为应用中心应用，
+  同样受该限制。
 
 结论：在“共享宿主内核、不伪造块设备、不触碰宿主存储”的约束同时成立时，
 fnOS 的本地存储模型无法安全容器化。要满足文件管理/应用中心/相册影视的完整
@@ -322,7 +325,7 @@ core 会被拒绝（`signull`）；`upowerd` 的 remount、`lshw` 的目录读�
 | 文件管理器/本地卷 | 未完成 | 显示「未创建存储空间」 |
 | 远程挂载（WebDAV 客户端） | 已验证 | rootless + `/dev/fuse` + `CAP_SYS_ADMIN`；`compat-remote` 挂载、读取、写入成功 |
 | SMB/NFS/WebDAV 共享导出 | 部分验证 | SMB 可列共享/目录，匿名读写被 `trim_perms` 拒绝；NFS 已禁用；WebDAV 共享服务未监听 5005/5006（未配置共享） |
-| 应用中心安装 | 未验证 | 应用列表可加载；安装卷选择与远程挂载作为安装卷未验证 |
+| 应用中心安装 | 未验证 | 应用列表可加载；安装请求要求本地 `volumeID`，远程挂载（`cloud_%d`）不能替代 |
 | 飞牛相册 | 未验证 | 依赖存储与缩略图 |
 | 嵌套 Docker | 未实现 | 第一阶段禁用 |
 | 升级/内核包 | 未实现 | 内核升级在共享内核下不可行，需禁用 |

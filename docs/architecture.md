@@ -627,5 +627,7 @@ FUSE 挂载成功：
 存储，但 `CAP_SYS_ADMIN` 属于高风险能力；CLI 将其实现为默认关闭的
 `fuse_remote_mount` 选项，且不会自动挂载任何远程存储。
 
-未逐一验证 SMB/FTP/SFTP/NFS 远程挂载，也未验证应用中心是否接受远程挂载作为
-安装卷。一次性实例、临时 WebDAV 源和测试账户仅在本地测试期间存在，未写入仓库。
+未逐一验证 SMB/FTP/SFTP/NFS 远程挂载。应用中心安装接口要求本地
+`volumeID int` 并调用 `ensureFreeSpace`；远程挂载的 storage id 为
+`cloud_%d`，静态证据表明远程挂载不能替代本地卷作为应用安装目标。一次性实例、
+临时 WebDAV 源和测试账户仅在本地测试期间存在，未写入仓库。
