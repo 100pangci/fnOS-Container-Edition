@@ -32,7 +32,7 @@
 | 登录、桌面加载、重启后持久化 | 已验证 |
 | CLI `start` 数据卷 seed 与 `restart` | 已验证 |
 | 文件管理器完整存储卷 | 未完成（提供 opt-in rootful loop 配置，未验证） |
-| SMB / NFS / WebDAV | SMB 部分验证（可列出共享；读写受 `trim_perms` 限制）；NFS/WebDAV 未完成 |
+| SMB / NFS / WebDAV | SMB 部分验证（可列出共享；读写受 `trim_perms` 限制）；NFS 已禁用；WebDAV 未监听（未配置共享） |
 | 应用中心安装 FPK | 未验证（安装流程需要选择存储卷，受本地卷限制） |
 | 飞牛相册 / 影视 | 未验证（依赖存储卷与缩略图，受同一限制） |
 | 嵌套 Docker | 第一阶段禁用 |

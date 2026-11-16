@@ -64,6 +64,8 @@ can not probe trim dev
 | Open vSwitch | 内核 datapath 或 userspace vSwitch | 禁用；不使用 OVS |
 | nfs-server | 内核 `nfsd`/`lockd` | 禁用内核 NFS 服务；后续以用户态导出或宿主挂载替代 |
 | SMB | `smbd` 用户态 + 内核文件系统接口 | 部分验证：`smbd` 可运行并手动导出目录，`smbclient` 可列共享/目录；匿名读写被 `trim_perms` 拒绝，需 fnOS 用户/ACL 配置 |
+| WebDAV | 用户态 `webdav` 服务（5005/5006） | 实测未监听：未配置共享时不启动；需先完成共享/存储配置 |
+| NFS | 内核 `nfsd`/`lockd` | 单元 `nfs-server` 已 disabled，容器内无 `nfsd` 进程 |
 
 ### 2.5 硬件管理
 
@@ -154,6 +156,8 @@ fnOS 的存储服务假定卷由内核块设备、分区、文件系统和 `moun
 4. 远程挂载由 rclone + FUSE 实现。容器内默认无 `/dev/fuse`；即使传入
    `--device /dev/fuse`，rootless 容器中的 FUSE 挂载仍返回
    `Operation not permitted`。
+5. 协议服务实测（2026-11-16）：`nfs-server` 为 disabled，容器内无 `nfsd`；
+   WebDAV 服务未监听 5005/5006（未配置共享），`OPTIONS /` 返回连接拒绝。
 
 表结构参考：
 
@@ -314,7 +318,7 @@ core 会被拒绝（`signull`）；`upowerd` 的 remount、`lshw` 的目录读�
 | 重启持久化 | 已验证 | 重启后登录成功 |
 | SELinux 弹窗 | 已止血 | 禁用触发源 + core=0；未关闭 Enforcing |
 | 文件管理器/卷 | 未完成 | 显示「未创建存储空间」 |
-| SMB/NFS/WebDAV | 未验证 | 依赖存储兼容层与内核 NFS |
+| SMB/NFS/WebDAV | 部分验证 | SMB 可列共享/目录，匿名读写被 `trim_perms` 拒绝；NFS 已禁用；WebDAV 端口 5005/5006 未监听（未配置共享） |
 | 应用中心安装 | 未验证 | 需 FPK 下载源与安装路径 |
 | 飞牛相册 | 未验证 | 依赖存储与缩略图 |
 | 嵌套 Docker | 未实现 | 第一阶段禁用 |
