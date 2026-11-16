@@ -64,7 +64,7 @@ can not probe trim dev
 | Open vSwitch | 内核 datapath 或 userspace vSwitch | 禁用；不使用 OVS |
 | nfs-server | 内核 `nfsd`/`lockd` | 禁用内核 NFS 服务；后续以用户态导出或宿主挂载替代 |
 | SMB | `smbd` 用户态 + 内核文件系统接口 | 部分验证：`smbd` 可运行并手动导出目录，`smbclient` 可列共享/目录；匿名读写被 `trim_perms` 拒绝，需 fnOS 用户/ACL 配置 |
-| WebDAV | 用户态 `webdav` 服务（5005/5006） | 实测未监听：未配置共享时不启动；需先完成共享/存储配置 |
+| WebDAV | rclone/FUSE 远程挂载客户端；用户态 `webdav` 共享导出服务（5005/5006） | 远程挂载客户端已验证（rootless + `/dev/fuse` + `CAP_SYS_ADMIN`，WebDAV 读写成功）；共享导出服务未监听，需先配置共享 |
 | NFS | 内核 `nfsd`/`lockd` | 单元 `nfs-server` 已 disabled，容器内无 `nfsd` 进程 |
 
 ### 2.5 硬件管理
@@ -153,11 +153,13 @@ fnOS 的存储服务假定卷由内核块设备、分区、文件系统和 `moun
    显示“已移除”。
 3. `is_trim_storage`（`libndev.so`）检查 device-mapper 设备与 LVM 名称，本地
    卷必须来自 LVM/dm 块设备，bind mount 或伪造 UUID 无法成为正常卷。
-4. 远程挂载由 rclone + FUSE 实现。容器内默认无 `/dev/fuse`；即使传入
-   `--device /dev/fuse`，rootless 容器中的 FUSE 挂载仍返回
-   `Operation not permitted`。
+4. 远程挂载由 rclone + FUSE 实现。容器内默认无 `/dev/fuse`；仅传入
+   `--device /dev/fuse` 时，rootless 容器中的 FUSE 挂载仍返回
+   `Operation not permitted`。同时增加 `--cap-add SYS_ADMIN` 后 FUSE 挂载成功；
+   在一次性实例中通过“文件管理 → 远程挂载 → WebDAV”创建 `compat-remote`，
+   挂载点为 `/vol02/1000-1-376d3ec4`（`fuse.rclone`），读取和写入均成功。
 5. 协议服务实测（2026-11-16）：`nfs-server` 为 disabled，容器内无 `nfsd`；
-   WebDAV 服务未监听 5005/5006（未配置共享），`OPTIONS /` 返回连接拒绝。
+   WebDAV 共享导出服务未监听 5005/5006（未配置共享），`OPTIONS /` 返回连接拒绝。
 
 表结构参考：
 
@@ -290,8 +292,8 @@ fnOS 的本地存储模型无法安全容器化。要满足文件管理/应用�
 | 宿主 `/run/podman/podman.sock` | 控制宿主容器 | **禁止** |
 | `/dev/kvm`、`/dev/mem` | 虚拟化/物理内存 | **禁止** |
 | 宿主块设备 `/dev/sd*`、`/dev/nvme*` | 存储管理 | **禁止** |
-| `CAP_SYS_ADMIN` | 挂载/命名空间管理 | **默认禁止**；远程挂载若必须使用需单独评估 |
-| `/dev/fuse` | rclone/FUSE 远程挂载 | 默认不传；rootless 下单独传入仍可能 EPERM |
+| `CAP_SYS_ADMIN` | 挂载/命名空间管理 | **默认禁止**；仅 `fuse_remote_mount=true` 时授予，用于 FUSE 远程挂载（已验证 WebDAV） |
+| `/dev/fuse` | rclone/FUSE 远程挂载 | 仅 `fuse_remote_mount=true` 时传入；rootless + `CAP_SYS_ADMIN` 下已验证 WebDAV 读写 |
 | `--ulimit core=0:0` | 阻止崩溃服务生成 core 并触发宿主 coredump 处理 | 采用 |
 | 数据卷 `:Z` | SELinux 重标签 | 采用（可配置） |
 | 自定义 SELinux 策略 | 精确允许少量宿主访问 | 后续阶段评估 |
@@ -317,18 +319,20 @@ core 会被拒绝（`signull`）；`upowerd` 的 remount、`lshw` 的目录读�
 | 登录与桌面 | 已验证 | test-user / tester 均可进入桌面 |
 | 重启持久化 | 已验证 | 重启后登录成功 |
 | SELinux 弹窗 | 已止血 | 禁用触发源 + core=0；未关闭 Enforcing |
-| 文件管理器/卷 | 未完成 | 显示「未创建存储空间」 |
-| SMB/NFS/WebDAV | 部分验证 | SMB 可列共享/目录，匿名读写被 `trim_perms` 拒绝；NFS 已禁用；WebDAV 端口 5005/5006 未监听（未配置共享） |
-| 应用中心安装 | 未验证 | 需 FPK 下载源与安装路径 |
+| 文件管理器/本地卷 | 未完成 | 显示「未创建存储空间」 |
+| 远程挂载（WebDAV 客户端） | 已验证 | rootless + `/dev/fuse` + `CAP_SYS_ADMIN`；`compat-remote` 挂载、读取、写入成功 |
+| SMB/NFS/WebDAV 共享导出 | 部分验证 | SMB 可列共享/目录，匿名读写被 `trim_perms` 拒绝；NFS 已禁用；WebDAV 共享服务未监听 5005/5006（未配置共享） |
+| 应用中心安装 | 未验证 | 应用列表可加载；安装卷选择与远程挂载作为安装卷未验证 |
 | 飞牛相册 | 未验证 | 依赖存储与缩略图 |
 | 嵌套 Docker | 未实现 | 第一阶段禁用 |
 | 升级/内核包 | 未实现 | 内核升级在共享内核下不可行，需禁用 |
 
 ## 9. 后续工作
 
-1. 存储兼容层：已确认 bind mount 与 `mount` 元数据不足以形成正常卷；下一步
-   评估官方目录型存储接口、rootful + `/dev/fuse` 或宿主侧协议导出。
-2. 应用中心 FPK 安装所需的路径、权限与网络。
+1. 存储兼容层：已确认 bind mount 与 `mount` 元数据不足以形成正常卷；目录型官方
+   接口不存在。远程挂载（WebDAV 客户端）已在 opt-in FUSE 模式下验证，后续扩展
+   SMB/FTP/SFTP/NFS 远程挂载；本地卷仍评估 rootful + loop 或宿主侧导出。
+2. 应用中心 FPK 安装所需的路径、权限与网络，以及远程挂载是否可作为安装卷。
 3. 为 SELinux 编写最小策略或文档化容器标签方案，避免依赖禁用服务。
 4. 嵌套 Docker 仅在有明确隔离方案时启用，不暴露宿主 socket。
 5. 升级路径：禁止容器内内核/引导更新，应用与用户空间更新需独立评估。

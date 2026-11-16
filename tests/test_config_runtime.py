@@ -62,6 +62,20 @@ class ConfigTests(unittest.TestCase):
                      loop_device="/dev/loop12", loop_allow_sys_admin=True)
         self.assertEqual(cfg.storage_devices(), (["/dev/loop12"], ["SYS_ADMIN"]))
 
+    def test_fuse_remote_mount_defaults_off(self):
+        cfg = Config(data_dir="/tmp/fnos-test")
+        self.assertFalse(cfg.fuse_remote_mount)
+        self.assertEqual(cfg.remote_mount_devices(), ([], []))
+
+    def test_fuse_remote_mount_returns_device_and_capability(self):
+        cfg = Config(data_dir="/tmp/fnos-test", fuse_remote_mount=True)
+        self.assertEqual(cfg.remote_mount_devices(), (["/dev/fuse"], ["SYS_ADMIN"]))
+
+    def test_fuse_remote_mount_requires_boolean(self):
+        cfg = Config(data_dir="/tmp/fnos-test", fuse_remote_mount="yes")
+        with self.assertRaises(ValueError):
+            cfg.remote_mount_devices()
+
 
 class RuntimeArgsTests(unittest.TestCase):
     def _spec(self, volumes=None, devices=None, cap_add=None):

@@ -18,5 +18,6 @@
   "media_mounts": [],
   "storage_mode": "none",
   "loop_device": "",
-  "loop_allow_sys_admin": false
+  "loop_allow_sys_admin": false,
+  "fuse_remote_mount": false
 }

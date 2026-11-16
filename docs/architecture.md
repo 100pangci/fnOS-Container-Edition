@@ -595,11 +595,37 @@ ISO 8.3 名称，导致找不到载荷。
 
 在一次性容器中运行仓库单元测试（不读取官方 ISO，不需要 fnOS 镜像）：
 
-- Debian 12 基座 `python:3.11-slim-bookworm`：20 个测试通过；
-- Ubuntu 24.04 + `python3`：20 个测试通过；
-- Fedora 宿主：20 个测试通过。
+- Debian 12 基座 `python:3.11-slim-bookworm`：23 个测试通过（含新增 FUSE 配置测试）；
+- Ubuntu 24.04 + `python3`：23 个测试通过（含新增 FUSE 配置测试）；
+- Fedora 宿主：23 个测试通过（含新增 FUSE 配置测试）。
 
 这只验证 CLI、配置、ISO 解析和参数生成的 Python 兼容性，不验证 fnOS 在
 Debian/Ubuntu 宿主上的实际启动、systemd、SELinux 或存储行为。真实 fnOS 运行
 验证仍只在 Fedora Server + Podman 环境完成；其他发行版的完整运行验证需要
 独立宿主。
+
+### 14.12 FUSE 远程挂载验证（rootless）
+
+此前只传入 `--device /dev/fuse` 时，rootless 容器中的 FUSE 挂载仍返回
+`Operation not permitted`。本次在一次性实例中增加 `--cap-add SYS_ADMIN` 后，
+FUSE 挂载成功：
+
+- 探针：在一次性容器内用 `rclone mount` 挂载本地目录，读取到 `hello`；
+  未启动 systemd，也未修改任何数据卷；
+- fnOS 一次性实例（宿主端口 5726/5727）使用同样的设备/能力参数启动，
+  完成初始化并登录；
+- 在“文件管理 → 远程挂载 → 挂载远程文件夹 → WebDAV”中配置容器内
+  `rclone serve webdav 127.0.0.1:5800`，挂载名 `compat-remote`；
+- `/proc/self/mountinfo` 显示挂载点为 `/vol02/1000-1-376d3ec4`，
+  文件系统类型 `fuse.rclone`，挂载选项包含 `allow_other`；
+- 读取挂载点中的 `hello.txt` 得到 `hello-from-remote`；写入 `written.txt`
+  后，容器内 WebDAV 源目录立即出现该文件；
+- 文件管理 UI 的远程挂载列表显示 `compat-remote` / `test@127.0.0.1`。
+
+结论：fnOS 的远程挂载客户端（至少 WebDAV）可以在 rootless Podman 容器中工作，
+条件是显式传入 `/dev/fuse` 和 `CAP_SYS_ADMIN`。该能力不伪造块设备、不触碰宿主
+存储，但 `CAP_SYS_ADMIN` 属于高风险能力；CLI 将其实现为默认关闭的
+`fuse_remote_mount` 选项，且不会自动挂载任何远程存储。
+
+未逐一验证 SMB/FTP/SFTP/NFS 远程挂载，也未验证应用中心是否接受远程挂载作为
+安装卷。一次性实例、临时 WebDAV 源和测试账户仅在本地测试期间存在，未写入仓库。

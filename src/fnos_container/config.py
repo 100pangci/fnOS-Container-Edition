@@ -46,6 +46,13 @@ class Config:
     loop_device: str = ""               # e.g. /dev/loop12
     loop_allow_sys_admin: bool = False  # explicit acknowledgement of SYS_ADMIN risk
 
+    # Opt-in FUSE remote-mount support.  When true, the container receives
+    # /dev/fuse and CAP_SYS_ADMIN so fnOS can mount SMB/WebDAV/FTP/SFTP/NFS
+    # remotes through rclone.  It does not mount anything automatically; the
+    # operator configures remotes in the fnOS UI.  Verified read/write with a
+    # WebDAV remote in a rootless Podman container.
+    fuse_remote_mount: bool = False
+
     @property
     def data_path(self) -> Path:
         return Path(self.data_dir).expanduser()
@@ -94,6 +101,20 @@ class Config:
                 "this grants CAP_SYS_ADMIN and is high-risk"
             )
         return [self.loop_device], ["SYS_ADMIN"]
+
+    def remote_mount_devices(self) -> tuple:
+        """Return (devices, capabilities) for opt-in FUSE remote mounts.
+
+        This only exposes /dev/fuse and CAP_SYS_ADMIN.  It does not create,
+        mount or configure any remote storage.  FUSE mounts are user-space and
+        do not touch host block devices, but CAP_SYS_ADMIN is still a
+        high-risk capability and must be explicitly enabled.
+        """
+        if not isinstance(self.fuse_remote_mount, bool):
+            raise ValueError("fuse_remote_mount must be true or false")
+        if not self.fuse_remote_mount:
+            return [], []
+        return ["/dev/fuse"], ["SYS_ADMIN"]
 
 
 def load(path: Optional[Path] = None) -> Config:

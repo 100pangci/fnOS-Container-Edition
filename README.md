@@ -31,15 +31,17 @@
 | 初始化与管理员账户 | 已验证 |
 | 登录、桌面加载、重启后持久化 | 已验证 |
 | CLI `start` 数据卷 seed 与 `restart` | 已验证 |
-| 文件管理器完整存储卷 | 未完成（提供 opt-in rootful loop 配置，未验证） |
-| SMB / NFS / WebDAV | SMB 部分验证（可列出共享；读写受 `trim_perms` 限制）；NFS 已禁用；WebDAV 未监听（未配置共享） |
-| 应用中心安装 FPK | 未验证（安装流程需要选择存储卷，受本地卷限制） |
+| 文件管理器完整存储卷 | 未完成（远程挂载已验证；本地存储卷提供 opt-in rootful loop 配置，未验证） |
+| 远程挂载（WebDAV 客户端） | 已验证（opt-in FUSE；挂载、读取、写入成功） |
+| SMB / NFS / WebDAV 共享导出 | SMB 部分验证（可列出共享；读写受 `trim_perms` 限制）；WebDAV 服务未监听；NFS 已禁用 |
+| 应用中心安装 FPK | 未验证（可加载应用列表；安装卷选择与本地卷限制未验证） |
 | 飞牛相册 / 影视 | 未验证（依赖存储卷与缩略图，受同一限制） |
 | 嵌套 Docker | 第一阶段禁用 |
 | 内核/引导升级 | 不支持（共享宿主内核） |
 
 详细分析见 [docs/architecture.md](docs/architecture.md) 与
-[docs/dependency-analysis.md](docs/dependency-analysis.md)。
+[docs/dependency-analysis.md](docs/dependency-analysis.md)；远程挂载配置见
+[docs/remote-mount.md](docs/remote-mount.md)。
 
 ## 系统要求
 
@@ -139,7 +141,8 @@
   "media_mounts": [],
   "storage_mode": "none",
   "loop_device": "",
-  "loop_allow_sys_admin": false
+  "loop_allow_sys_admin": false,
+  "fuse_remote_mount": false
 }
 ```
 
@@ -156,6 +159,12 @@
   `/dev/loopN`，拒绝宿主磁盘。风险与步骤见
   [docs/rootful-loop-storage.md](docs/rootful-loop-storage.md)，当前**未验证**，
   不是默认部署方案。
+- `fuse_remote_mount` 默认为 false。设为 true 时，CLI 会向容器传入宿主
+  `/dev/fuse` 并追加 `CAP_SYS_ADMIN`，使 fnOS 的“文件管理 → 远程挂载”
+  能通过 rclone/FUSE 挂载 SMB/WebDAV/FTP/SFTP/NFS。CLI 不会自动创建或挂载
+  任何远程存储；远程配置仍由用户在 fnOS UI 中完成。已验证 rootless Podman
+  下 WebDAV 远程挂载的读取与写入。该能力需要宿主 FUSE 支持，且
+  `CAP_SYS_ADMIN` 属于高风险能力，默认关闭。
 
 ## 安全模型
 
@@ -205,6 +214,7 @@ src/compat/
 docs/
   architecture.md               # 架构与静态分析
   dependency-analysis.md        # 依赖与兼容性分析
+  remote-mount.md               # FUSE 远程挂载配置与风险
 tests/                          # 单元测试
 ```
 
@@ -219,9 +229,9 @@ python3 -m unittest discover -s tests -v
 
 跨发行版 CLI 测试（2026-11-16 实测）：
 
-- Debian 12 基座镜像（`python:3.11-slim-bookworm`）：20 个单元测试通过；
-- Ubuntu 24.04：安装 Python 3 后 20 个单元测试通过；
-- Fedora：宿主环境 20 个单元测试通过。
+- Debian 12 基座镜像（`python:3.11-slim-bookworm`）：23 个单元测试通过；
+- Ubuntu 24.04：安装 Python 3 后 23 个单元测试通过；
+- Fedora：宿主环境 23 个单元测试通过。
 
 GitHub Actions 也会在 Debian 12、Ubuntu 24.04、Fedora 上运行同一组测试。
 这些结果只验证 CLI/配置的跨发行版兼容性，**不等于** fnOS 容器的真实运行验证。
@@ -245,10 +255,13 @@ GitHub Actions 也会在 Debian 12、Ubuntu 24.04、Fedora 上运行同一组测
 - 因此在共享宿主内核的容器模型下，本地卷、应用中心安装、飞牛相册/影视的完整
   功能无法同时满足所有安全约束；要获得完整功能需要放宽约束或改用项目排除的
   虚拟机方案。
-- 远程挂载使用 rclone/FUSE；rootless 容器默认没有 `/dev/fuse`，单独传入后仍可能
-  因缺少挂载能力返回 `EPERM`。
-- 文件管理器目前显示“未创建存储空间”，这是预期的未完成状态。
-- 应用中心、相册、影视等依赖存储与下载源的功能尚未验证。
+- 远程挂载使用 rclone/FUSE。rootless 容器需要显式启用 `fuse_remote_mount`，
+  由 CLI 传入 `/dev/fuse` 和 `CAP_SYS_ADMIN`；WebDAV 读写已验证，SMB/FTP/SFTP/NFS
+  远程挂载尚未逐一验证。
+- 文件管理器目前仍显示“未创建存储空间”，这是本地卷未完成的预期状态；远程挂载
+  类别可以使用。
+- 应用中心可以加载应用列表，但安装流程需要选择存储卷；远程挂载是否可作为安装卷、
+  本地卷受限时的安装行为尚未验证。相册、影视等依赖存储与下载源的功能同样未验证。
 - 容器内的“运行时间”等系统信息可能显示宿主数据（共享 `/proc`）。
 - 自签名 HTTPS 证书需要手动信任；生产部署建议由反向代理终止 TLS。
 

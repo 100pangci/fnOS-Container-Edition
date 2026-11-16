@@ -273,13 +273,37 @@ def cmd_start(args) -> int:
         if not seed_volume(runtime, cfg.image, target, str(host)):
             eprint(f"警告：{sub} 初始化失败，继续")
 
-    devices, cap_add = cfg.storage_devices()
-    if devices and is_rootless(runtime):
+    loop_devices, loop_caps = cfg.storage_devices()
+    if loop_devices and is_rootless(runtime):
         eprint(
             "错误：storage_mode=loop 需要 rootful Podman/Docker；当前检测到 rootless。\n"
             "该模式仅用于用户明确接受风险的一次性/专用环境，不是默认部署。"
         )
         return 7
+
+    fuse_devices, fuse_caps = cfg.remote_mount_devices()
+    if fuse_devices:
+        if not os.path.exists("/dev/fuse"):
+            eprint(
+                "错误：fuse_remote_mount=true 需要宿主提供 /dev/fuse。\n"
+                "请确认内核 FUSE 支持已启用；本工具不会加载内核模块或修改宿主。"
+            )
+            return 8
+        if not os.access("/dev/fuse", os.R_OK | os.W_OK):
+            eprint(
+                "错误：当前用户无法读写 /dev/fuse。\n"
+                "请检查设备权限，或由管理员为运行容器的用户授予访问权限。"
+            )
+            return 8
+
+    devices = list(loop_devices)
+    for device in fuse_devices:
+        if device not in devices:
+            devices.append(device)
+    cap_add = list(loop_caps)
+    for capability in fuse_caps:
+        if capability not in cap_add:
+            cap_add.append(capability)
 
     spec = RunSpec(
         runtime=runtime,
@@ -398,6 +422,10 @@ def cmd_doctor(args) -> int:
         subgid = _subid_ok("/etc/subgid")
         add("subuid", subuid, "/etc/subuid")
         add("subgid", subgid, "/etc/subgid")
+
+    if cfg.fuse_remote_mount:
+        fuse_ok = os.path.exists("/dev/fuse") and os.access("/dev/fuse", os.R_OK | os.W_OK)
+        add("fuse remote mount", fuse_ok, "/dev/fuse (opt-in; grants CAP_SYS_ADMIN)")
 
     trimafs = _module_present("trimafs2")
     add("trimafs (expected absent)", not trimafs,
