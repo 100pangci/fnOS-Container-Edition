@@ -63,7 +63,7 @@ can not probe trim dev
 | DPDK | hugepages、物理网卡、VFIO | 禁用 |
 | Open vSwitch | 内核 datapath 或 userspace vSwitch | 禁用；不使用 OVS |
 | nfs-server | 内核 `nfsd`/`lockd` | 禁用内核 NFS 服务；后续以用户态导出或宿主挂载替代 |
-| SMB | `smbd` 用户态 + 内核文件系统接口 | 可运行，但共享目录需存储兼容层 |
+| SMB | `smbd` 用户态 + 内核文件系统接口 | 部分验证：`smbd` 可运行并手动导出目录，`smbclient` 可列共享/目录；匿名读写被 `trim_perms` 拒绝，需 fnOS 用户/ACL 配置 |
 
 ### 2.5 硬件管理
 

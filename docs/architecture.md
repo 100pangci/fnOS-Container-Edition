@@ -575,3 +575,18 @@ ISO 8.3 名称，导致找不到载荷。
 综合结论：在“共享宿主内核、不伪造块设备、不触碰宿主存储”三项约束同时成立
 时，fnOS 的本地存储模型无法安全容器化。要获得文件管理、应用中心、相册/影视
 的完整功能，必须放宽至少一项约束，或改用本项目明确排除的虚拟机方案。
+
+### 14.10 SMB 服务部分验证
+
+在一次性实例中手动添加一个测试共享（`/etc/samba/smb.custom.conf`，
+`path=/vol01`，`map to guest = Bad User`），并执行 `smbcontrol smbd reload-config`：
+
+- `smbclient -L localhost -N` 能列出 `compat-test` 共享；
+- `smbclient //localhost/compat-test -N -c "ls"` 能列出 `/vol01` 中的文件；
+- 匿名 `put`/`get` 返回 `NT_STATUS_ACCESS_DENIED`，即使把 `/vol01` 和文件
+  权限改为 777/666；fnOS 的 `trim_perms` VFS 模块仍会拒绝；
+- 测试共享配置已清理，`smbd` 继续运行。
+
+结论：SMB 服务本身可以在容器内启动并导出目录，但实际读写受 fnOS 的用户/ACL
+映射控制，不能仅靠 Unix 权限绕过。这不是 fnOS UI 的“共享文件夹”管理，也未
+验证认证用户读写；状态只能标记为“部分验证”。NFS/WebDAV 仍未验证。
