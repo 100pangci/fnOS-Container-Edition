@@ -217,9 +217,15 @@ python3 -m unittest discover -s tests -v
 
 测试不依赖官方 ISO：ISO 解析测试使用合成的目录记录，配置/运行时测试使用纯数据。
 
-GitHub Actions 在 Debian 12、Ubuntu 24.04、Fedora 上运行同一组单元测试，用于
-CLI/配置的跨发行版兼容性检查；这**不等于** fnOS 容器的真实运行验证。真实
-fnOS 启动、登录与存储实验目前只在 Fedora Server + Podman 环境完成。
+跨发行版 CLI 测试（2026-11-16 实测）：
+
+- Debian 12 基座镜像（`python:3.11-slim-bookworm`）：20 个单元测试通过；
+- Ubuntu 24.04：安装 Python 3 后 20 个单元测试通过；
+- Fedora：宿主环境 20 个单元测试通过。
+
+GitHub Actions 也会在 Debian 12、Ubuntu 24.04、Fedora 上运行同一组测试。
+这些结果只验证 CLI/配置的跨发行版兼容性，**不等于** fnOS 容器的真实运行验证。
+真实 fnOS 启动、登录与存储实验目前只在 Fedora Server + Podman 环境完成。
 
 ## 已知限制
 

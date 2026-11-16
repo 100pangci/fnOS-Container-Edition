@@ -590,3 +590,16 @@ ISO 8.3 名称，导致找不到载荷。
 结论：SMB 服务本身可以在容器内启动并导出目录，但实际读写受 fnOS 的用户/ACL
 映射控制，不能仅靠 Unix 权限绕过。这不是 fnOS UI 的“共享文件夹”管理，也未
 验证认证用户读写；状态只能标记为“部分验证”。NFS/WebDAV 仍未验证。
+
+### 14.11 跨发行版 CLI 测试
+
+在一次性容器中运行仓库单元测试（不读取官方 ISO，不需要 fnOS 镜像）：
+
+- Debian 12 基座 `python:3.11-slim-bookworm`：20 个测试通过；
+- Ubuntu 24.04 + `python3`：20 个测试通过；
+- Fedora 宿主：20 个测试通过。
+
+这只验证 CLI、配置、ISO 解析和参数生成的 Python 兼容性，不验证 fnOS 在
+Debian/Ubuntu 宿主上的实际启动、systemd、SELinux 或存储行为。真实 fnOS 运行
+验证仍只在 Fedora Server + Podman 环境完成；其他发行版的完整运行验证需要
+独立宿主。

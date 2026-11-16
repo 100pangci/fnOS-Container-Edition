@@ -295,6 +295,7 @@ core 会被拒绝（`signull`）；`upowerd` 的 remount、`lshw` 的目录读�
 
 | 项目 | 状态 | 证据 |
 |---|---|---|
+| 跨发行版 CLI 单元测试 | 已验证（CLI 层） | Debian 12 基座、Ubuntu 24.04、Fedora 宿主各 20 个测试通过；不代表 fnOS 完整运行 |
 | ISO/Rock Ridge 解析 | 已验证 | `inspect --rootfs` 正确输出载荷、版本、内核、fstab |
 | 从 ISO 重建镜像 | 已验证 | build2 镜像启动成功，初始化/登录/桌面通过 |
 | systemd PID 1 启动 | 已验证 | 核心服务 active |
