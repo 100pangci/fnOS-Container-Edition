@@ -21,7 +21,13 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("/usr/trim/etc", targets)
         self.assertIn("/usr/trim/var", targets)
         self.assertIn("/usr/trim/logs", targets)
+        self.assertIn("/usr/local/apps", targets)
         self.assertTrue(all(relabel for _, _, relabel in specs))
+
+    def test_persist_apps_can_be_disabled(self):
+        cfg = Config(data_dir="/tmp/fnos-test", persist_apps=False)
+        targets = {container for _, container, _ in cfg.volume_specs()}
+        self.assertNotIn("/usr/local/apps", targets)
 
     def test_media_mount(self):
         cfg = Config(data_dir="/tmp/fnos-test",
@@ -33,6 +39,12 @@ class ConfigTests(unittest.TestCase):
         cfg = Config(data_dir="/tmp/fnos-test", media_mounts=["/srv/media"])
         with self.assertRaises(ValueError):
             cfg.volume_specs()
+
+    def test_storage_simulation_defaults_on(self):
+        cfg = Config(data_dir="/tmp/fnos-test")
+        self.assertTrue(cfg.storage_simulation)
+        self.assertEqual(cfg.simulation_port, 5668)
+        self.assertEqual(cfg.simulation_volume_mount, "/vol1")
 
     def test_storage_mode_defaults_to_none(self):
         cfg = Config(data_dir="/tmp/fnos-test")
@@ -126,6 +138,13 @@ class RuntimeArgsTests(unittest.TestCase):
         self.assertIn("5666:5666", args)
         self.assertIn("5667:5667", args)
         self.assertIn("/data/etc:/usr/trim/etc:Z", args)
+
+    def test_http_port_can_target_simulation_bridge(self):
+        spec = self._spec()
+        spec.container_http_port = 5668
+        args = build_run_args(spec)
+        self.assertIn("5666:5668", args)
+        self.assertIn("5667:5667", args)
 
     def test_environment(self):
         args = build_run_args(self._spec())

@@ -95,6 +95,18 @@ class ProxyHelperTests(unittest.TestCase):
         self.assertFalse(_origin_allowed("http://127.0.0.1:5666", "127.0.0.1", 5668))
         self.assertFalse(_origin_allowed("null", "127.0.0.1", 5668))
 
+    def test_origin_matches_request_host_for_published_port(self):
+        # In-container bridge behind `-p 5666:5668`: the browser may use a LAN
+        # name, so same-origin is defined by Origin == Host.
+        self.assertTrue(_origin_allowed(
+            "http://nas.local:5666", "0.0.0.0", 5668, "nas.local:5666"))
+        self.assertFalse(_origin_allowed(
+            "http://evil.example:5666", "0.0.0.0", 5668, "nas.local:5666"))
+        self.assertFalse(_origin_allowed(
+            "http://nas.local:5667", "0.0.0.0", 5668, "nas.local:5666"))
+        self.assertFalse(_origin_allowed(
+            "null", "0.0.0.0", 5668, "nas.local:5666"))
+
 
 class ProviderTests(unittest.TestCase):
     def setUp(self):
@@ -135,6 +147,19 @@ class ProviderTests(unittest.TestCase):
         )
         self.assertEqual(patched["result"], "fail")
         self.assertNotIn("stor", patched)
+
+    def test_storage_general_reports_normal_volume(self):
+        # The desktop status bar calls stor.general; the real backend marks
+        # the bind-mounted directory as removed=1.
+        replies = StorageProvider().immediate(
+            "stor.general", {"reqid": "2a", "req": "stor.general"}, self.state
+        )
+        entry = replies[0]["array"][0]
+        self.assertEqual(entry["removed"], 0)
+        self.assertEqual(entry["storId"], 1)
+        self.assertEqual(entry["mountpoint"], "/vol1")
+        self.assertEqual(entry["name"], "vol1")
+        self.assertIn("fssize", entry)
 
     def test_storage_id_follows_mount_point(self):
         state = BridgeState(
@@ -193,6 +218,24 @@ class ProviderTests(unittest.TestCase):
         self.assertIsNone(
             StorageProvider().immediate("stor.listStor", {"reqid": "7"}, state)
         )
+
+    def test_virtual_volume_is_enabled_by_default(self):
+        state = BridgeState()
+        self.assertTrue(state.virtual_volume)
+        self.assertIsNotNone(
+            StorageProvider().immediate("stor.listStor", {"reqid": "8"}, state)
+        )
+
+    def test_cli_enables_virtual_volume_by_default(self):
+        from fnos_container.cli import build_parser
+
+        parser = build_parser()
+        args = parser.parse_args(["bridge", "--upstream-port", "5666"])
+        self.assertTrue(args.virtual_volume)
+        args = parser.parse_args(
+            ["bridge", "--upstream-port", "5666", "--no-virtual-volume"]
+        )
+        self.assertFalse(args.virtual_volume)
 
 
 if __name__ == "__main__":

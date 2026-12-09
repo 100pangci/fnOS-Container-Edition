@@ -109,6 +109,9 @@ class RunSpec:
     ulimit_core_zero: bool = True
     devices: list = field(default_factory=list)   # opt-in, e.g. ["/dev/loop12"]
     cap_add: list = field(default_factory=list)   # opt-in, e.g. ["SYS_ADMIN"]
+    # Container port that host ``http_port`` is published to.  Defaults to
+    # nginx (5666); the storage simulation publishes to the bridge instead.
+    container_http_port: int = 5666
 
 
 def build_run_args(spec: RunSpec) -> list:
@@ -117,7 +120,7 @@ def build_run_args(spec: RunSpec) -> list:
         "--name", spec.name,
         "--hostname", spec.hostname,
         "--systemd=always",
-        "-p", f"{spec.http_port}:5666",
+        "-p", f"{spec.http_port}:{spec.container_http_port}",
         "-p", f"{spec.https_port}:5667",
     ]
     for port in spec.extra_ports:

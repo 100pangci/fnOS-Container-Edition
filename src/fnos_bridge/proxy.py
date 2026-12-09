@@ -59,8 +59,17 @@ def _reqid_key(value) -> Optional[str]:
     return None
 
 
-def _origin_allowed(origin: str, listen_host: str, listen_port: int) -> bool:
-    """Accept only an origin belonging to this bridge's own HTTP endpoint."""
+def _origin_allowed(origin: str, listen_host: str, listen_port: int,
+                    host_header: Optional[str] = None) -> bool:
+    """Accept same-origin browser requests only.
+
+    The bridge normally listens on loopback, so loopback origins are accepted.
+    When it runs inside the container behind a port publish (the default
+    storage-simulation deployment), the browser talks to a LAN address the
+    bridge cannot predict.  In that case the origin must exactly match the
+    request ``Host`` header, which is the standard same-origin check; a
+    cross-site page cannot forge either value to match the other.
+    """
     try:
         parts = urllib.parse.urlsplit(origin)
     except ValueError:
@@ -69,6 +78,24 @@ def _origin_allowed(origin: str, listen_host: str, listen_port: int) -> bool:
         return False
     if parts.hostname is None or parts.username or parts.password:
         return False
+    if host_header:
+        host_parts = urllib.parse.urlsplit("//" + host_header)
+        if (host_parts.hostname and
+                host_parts.hostname.lower() == parts.hostname.lower()):
+            try:
+                origin_port = parts.port
+            except ValueError:
+                return False
+            if origin_port is None:
+                origin_port = 443 if parts.scheme == "https" else 80
+            try:
+                host_port = host_parts.port
+            except ValueError:
+                return False
+            if host_port is None:
+                host_port = 80
+            if origin_port == host_port:
+                return True
     allowed = {"127.0.0.1", "localhost", "::1"}
     allowed.add(listen_host.lower().strip("[]"))
     if parts.hostname.lower() not in allowed:
@@ -234,7 +261,8 @@ class BridgeProxy:
 
     async def _handle_websocket(self, reader, writer, head: HttpHead) -> None:
         origin = head.get("origin")
-        if origin and not _origin_allowed(origin, self.listen_host, self.listen_port):
+        if origin and not _origin_allowed(
+                origin, self.listen_host, self.listen_port, head.get("host")):
             self.log(f"rejected websocket origin {origin!r}")
             writer.write(
                 b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"

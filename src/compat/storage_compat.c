@@ -59,10 +59,14 @@ static void compat_log(const char *fn, const char *arg, bool result)
     char buf[512];
     int n = snprintf(buf, sizeof(buf), "%s(%s) -> %d\n",
                      fn, arg ? arg : "(null)", result ? 1 : 0);
-    if (n > 0) {
-        ssize_t ignored = write(log_fd, buf, (size_t)n);
-        (void)ignored;
+    if (n < 0) {
+        return;
     }
+    if ((size_t)n > sizeof(buf) - 1) {
+        n = (int)sizeof(buf) - 1;
+    }
+    ssize_t ignored = write(log_fd, buf, (size_t)n);
+    (void)ignored;
 }
 
 /*
@@ -77,7 +81,15 @@ static bool is_container_volume(const char *path)
         return false;
     }
     const char *suffix = path + 4;
-    return *suffix == '\0' || (*suffix >= '0' && *suffix <= '9');
+    int digits = 0;
+    while (*suffix >= '0' && *suffix <= '9') {
+        if (++digits > 4) {
+            return false;
+        }
+        suffix++;
+    }
+    /* Exactly "/vol" + 1..4 digits: reject "/vol", "/vol1abc" and "/vol/". */
+    return digits > 0 && *suffix == '\0';
 }
 
 bool is_trim_storage(const char *dev)

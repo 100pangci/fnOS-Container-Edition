@@ -1,3 +1,20 @@
+# 存储兼容层（实验性，默认不启用）
+
+本目录有两个独立组件，**不要混用**：
+
+| 文件 | 作用 | 状态 |
+|---|---|---|
+| `storage_compat.c` | 只读诊断探针：记录 `is_trim_storage`/`is_dev_diskmapper` 调用 | 仅用于分析 |
+| `volume_semantics.c` | 卷语义 shim：在标准内核上恢复回收站 magic 与 ACL mask | opt-in，已实测 |
+
+`volume_semantics.c` 的配置、启用步骤、安全边界与验证记录见
+[../../docs/volume-semantics.md](../../docs/volume-semantics.md)。它由
+`fnos-container compat build/install` 管理，或由配置项
+`volume_semantics: true` 在 `start`/`restart` 时自动安装；只注入
+`trim_main.service`，不涉及宿主机或块设备。
+
+---
+
 # 存储兼容层探针（实验性，默认不启用）
 
 `storage_compat.c` 用于验证 fnOS 卷判定逻辑在容器中的实际调用形态。它不是默认
@@ -20,10 +37,11 @@
 
 ## 与虚拟卷实验层的关系
 
-`storage_compat.c` 仍然只是诊断探针，不获得伪造设备的能力。项目另设默认关闭的
-虚拟卷实验层，阶段 A 由回环 JSON-RPC 兼容桥实现只读元数据模拟，不模拟
-`/sys/block`、不创建块设备；它不得传入或接管宿主块设备，不执行宿主
-LVM/格式化，也不关闭 SELinux。该实验层的边界见
+`storage_compat.c` 仍然只是诊断探针，不获得伪造设备的能力。项目另设块设备级
+虚拟卷实验层（默认关闭、尚未实现）；阶段 A 则使用默认启用的回环 JSON-RPC
+兼容桥实现只读元数据模拟，不模拟 `/sys/block`、不创建块设备，也不属于该块
+设备例外。两者都不得传入或接管宿主块设备，不执行宿主 LVM/格式化，也不关闭
+SELinux。实验层的边界见
 [../../docs/virtual-volume.md](../../docs/virtual-volume.md)，实现见
 [../../docs/bridge.md](../../docs/bridge.md)。探针与实验层不得混用，探针不会
 因为该例外而改变行为。

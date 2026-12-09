@@ -36,6 +36,12 @@ class Config:
     persist_trim_var: bool = True
     persist_trim_logs: bool = True
     persist_docker: bool = False
+    # Root-type fnOS apps install their binaries and data under
+    # /usr/local/apps (the system partition).  Without this mount, apps
+    # installed through the app center live only in the container layer and
+    # disappear on --replace/rebuild.  Default on: it is a bind mount inside
+    # data_dir and does not change SELinux or capabilities.
+    persist_apps: bool = True
     selinux_relabel: bool = True
     ulimit_core_zero: bool = True
     media_mounts: list = field(default_factory=list)   # ["/host/path:/vol01", ...]
@@ -46,6 +52,24 @@ class Config:
     storage_mode: str = "none"          # "none" | "loop"
     loop_device: str = ""               # e.g. /dev/loop12
     loop_allow_sys_admin: bool = False  # explicit acknowledgement of SYS_ADMIN risk
+
+    # Opt-in volume semantics shim.  bind-mounted volumes are ordinary Linux
+    # directories, but fnOS' file manager still issues trimfs trash/purge
+    # syscalls and writes ACL blobs without a mask.  When true, `start` loads
+    # src/compat/volume_semantics.so into trim_main.service (one service
+    # restart) so trash, restore and native ACL editing work on the standard
+    # kernel.  Off by default; it does not change mounts or SELinux.
+    volume_semantics: bool = False
+
+    # Storage metadata simulation, on by default.  `start` publishes the host
+    # HTTP port to an in-container instance of the detached JSON-RPC bridge
+    # (fnos_bridge) instead of nginx, so bind-mounted /volN directories appear
+    # as normal (not "removed") storage to the UI.  It rewrites metadata only:
+    # no block devices, mounts, capabilities or SELinux changes.  Set false to
+    # publish HTTP straight to nginx and disable the simulation service.
+    storage_simulation: bool = True
+    simulation_port: int = 5668          # in-container bridge listen port
+    simulation_volume_mount: str = "/vol1"
 
     # Opt-in FUSE remote-mount support.  When true, the container receives
     # /dev/fuse and CAP_SYS_ADMIN so fnOS can mount SMB/WebDAV/FTP/SFTP/NFS
@@ -71,6 +95,8 @@ class Config:
             volumes.append((str(self.data_path / "trim-logs"), "/usr/trim/logs", True))
         if self.persist_docker:
             volumes.append((str(self.data_path / "docker"), "/var/lib/docker", True))
+        if self.persist_apps:
+            volumes.append((str(self.data_path / "apps"), "/usr/local/apps", True))
         for spec in self.media_mounts:
             if ":" not in spec:
                 raise ValueError(f"invalid media_mounts entry: {spec!r} (expected host:container)")
@@ -149,6 +175,6 @@ def init(path: Optional[Path] = None, force: bool = False) -> tuple:
         save(cfg, path)
         created = True
     cfg.data_path.mkdir(parents=True, exist_ok=True)
-    for sub in ("postgresql", "trim-etc", "trim-var", "trim-logs", "docker"):
+    for sub in ("postgresql", "trim-etc", "trim-var", "trim-logs", "docker", "apps"):
         (cfg.data_path / sub).mkdir(parents=True, exist_ok=True)
     return cfg, path, created

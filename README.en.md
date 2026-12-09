@@ -49,18 +49,20 @@ still under development:
 | Login, desktop, persistence across restarts | Verified |
 | CLI `start` data-volume seeding and `restart` | Verified |
 | Full storage volumes in the file manager | Incomplete (WebDAV remote mount verified; read-only loop access verified in a restricted rootful container; native fnOS local volumes not verified) |
-| Virtual local-volume metadata (stage A) | Experimental and default-off; settings page shows a read-only `/vol1`, file manager not connected |
+| Trash / native ACL on bind-mounted volumes | Verified (opt-in `volume_semantics`; trash/restore/clear and kernel-enforced ACL) |
+| Virtual local-volume metadata (stage A) | Experimental, with simulation on by default and provisioned automatically by `start`; neither the desktop nor the storage page reports “removed”, and System Settings loads normally; read-only `/vol1`, file manager not connected |
 | Remote mount (WebDAV client) | Verified (opt-in FUSE; mount, read and write succeed) |
 | SMB / NFS / WebDAV share export | Partially verified (SMB can list shares; read/write blocked by `trim_perms`); WebDAV service not listening; NFS disabled |
-| Application Center FPK installation | Not verified (app list loads; installation requires a local `volumeID`, and remote mounts cannot substitute) |
+| Application Center FPK installation | Verified (an official store app was downloaded, installed, started and stopped through the REST API; `install_type=root` apps live in `/usr/local/apps`, persisted by `persist_apps`; volume-type apps and the Web UI click path are not yet verified) |
 | fnOS Photos / Media | Not verified (depends on storage volumes and thumbnails) |
 | Nested Docker | Disabled in stage 1 |
 | Kernel / boot upgrades | Unsupported (shared host kernel) |
 
 See [docs/architecture.md](docs/architecture.md) and
 [docs/dependency-analysis.md](docs/dependency-analysis.md) for the detailed
-analysis, and [docs/remote-mount.md](docs/remote-mount.md) for remote-mount
-configuration. The documentation is currently written in Chinese.
+analysis, [docs/remote-mount.md](docs/remote-mount.md) for remote-mount
+configuration and [docs/app-center.md](docs/app-center.md) for the App Center
+flow. The documentation is currently written in Chinese.
 
 ## Requirements
 
@@ -119,21 +121,39 @@ Then open:
 The first visit opens the `/system` initialization page, where you create the
 super-administrator account. After that you can log in to the desktop.
 
-### Experimental compatibility bridge (default off)
+### Storage-metadata simulation (enabled by default)
 
 The stage-A system-status and read-only virtual-volume metadata are provided
-by a separate loopback proxy. `start` does not enable it automatically:
+by `fnos-storage-simulation.service` inside the container. `start` provisions
+it automatically:
+
+- the container HTTP port (5668) is published to the host `http_port`
+  (5666 by default), and the bridge forwards to nginx on 5666;
+- virtual-volume metadata is on by default, with no extra flags;
+- the service is managed by systemd inside the container; `status` reports
+  the service and port mapping.
+
+Opening `http://127.0.0.1:5666/` therefore goes through the simulation: the
+device-information page no longer renders blank, the storage page no longer
+shows `/vol1` as “removed”, and System Settings no longer reports a network
+error. HTTPS 5667 connects straight to nginx and bypasses the simulation.
+
+Changing `storage_simulation`, `simulation_port` or
+`simulation_volume_mount` requires `start --replace`; `restart` refuses a
+mismatched port mapping. The standalone bridge remains available for
+debugging (it installs no service):
 
 ```bash
 podman exec fnos sh -lc \
   'mkdir -p /vol1 && printf "bridge read-only volume\n" > /vol1/README.txt'
 
-./fnos-container bridge --upstream-port 5666 --virtual-volume
+./fnos-container bridge --upstream-port 5666
 ```
 
-Then open `http://127.0.0.1:5668/`. This mode fixes the blank “local system
-information” page and shows a read-only `/vol1` on the storage page. The file
-manager and application installation are still not connected. See
+The standalone bridge also enables the virtual volume by default; pass
+`--no-virtual-volume` to keep only the system-status providers, then open
+`http://127.0.0.1:5668/`. This mode only fixes metadata; the file manager and
+application installation are still not connected. See
 [docs/bridge.md](docs/bridge.md) for the boundaries and extension model.
 
 ## CLI commands
@@ -149,7 +169,7 @@ manager and application installation are still not connected. See
 | `status` | Show container and image status |
 | `logs` | View container logs |
 | `doctor` | Check runtime, rootless mode, cgroups, SELinux, ports, subuid, etc. |
-| `bridge` | Start the default-off compatibility bridge (system status and read-only virtual-volume metadata) |
+| `bridge` | Run the compatibility bridge manually for debugging (system status and read-only virtual-volume metadata; virtual volume on by default, `--no-virtual-volume` disables it; managed mode is provisioned by `start`) |
 
 Show full options:
 
@@ -157,6 +177,31 @@ Show full options:
 ./fnos-container --help
 ./fnos-container build --help
 ```
+
+### Standardised live login testing
+
+fnOS authenticates over a WebSocket with an RSA/AES envelope followed by
+HMAC-signed requests. The repository ships a stdlib-only `fnos-client` so the
+flow does not have to be rewritten for every test:
+
+| Command | Description |
+|---|---|
+| `fnos-client probe` | Check the socket, RSA public key and `si`; no password needed |
+| `fnos-client login` | Real login; prints a redacted summary (no token/secret) |
+| `fnos-client rpc <method>` | Call any signed JSON-RPC method after login |
+
+```bash
+PYTHONPATH=src python3 -m fnos_client --url http://127.0.0.1:5666 probe
+FNOS_PASSWORD='***' PYTHONPATH=src python3 -m fnos_client \
+  --url http://127.0.0.1:5666 --user ywpc login
+PYTHONPATH=src python3 -m fnos_client \
+  --url http://127.0.0.1:5666 --user ywpc --password-file /run/secrets/fnos \
+  rpc stor.listStor
+```
+
+See [docs/testing.md](docs/testing.md) for the protocol, Python API, exit codes
+and security notes. Pass credentials through an environment variable or a 0600
+file, never through the repository or command-line arguments.
 
 ## Configuration
 
@@ -179,9 +224,14 @@ See [examples/config.json](examples/config.json). The default location is
   "persist_trim_var": true,
   "persist_trim_logs": true,
   "persist_docker": false,
+  "persist_apps": true,
+  "storage_simulation": true,
+  "simulation_port": 5668,
+  "simulation_volume_mount": "/vol1",
   "selinux_relabel": true,
   "ulimit_core_zero": true,
   "media_mounts": [],
+  "volume_semantics": false,
   "storage_mode": "none",
   "loop_device": "",
   "loop_allow_sys_admin": false,
@@ -191,6 +241,23 @@ See [examples/config.json](examples/config.json). The default location is
 
 - `data_dir` persists PostgreSQL, `/usr/trim/etc`, `/usr/trim/var`, logs and
   related directories.
+- `persist_apps` defaults to true and bind-mounts `/usr/local/apps` to
+  `data_dir/apps`. Application Center "system partition" installs
+  (`install_type=root`) keep binaries and data there; without it, apps live
+  only in the container layer and are lost on `--replace` or a rebuild. On
+  first start with an empty host directory the image's `/usr/local/apps`
+  skeleton is copied in.
+- `storage_simulation` defaults to true. `start` publishes the host
+  `http_port` to the in-container bridge's `simulation_port` (5668 by
+  default) and provisions `fnos-storage-simulation.service`; the bridge only
+  rewrites storage/system JSON-RPC metadata. `simulation_volume_mount`
+  defaults to `/vol1` and must be `/volN`. Changing these requires
+  `start --replace`.
+- `volume_semantics` defaults to false. When true, `start`/`restart` injects
+  `volume_semantics.so` into `trim_main.service` (one service restart) to
+  restore trash syscalls and POSIX ACL mask repair on a standard kernel. It
+  does not change host mounts, block devices or SELinux. See
+  [docs/volume-semantics.md](docs/volume-semantics.md).
 - `media_mounts` bind-mounts host directories into the container, e.g.
   `"/srv/media:/vol01"`. At this stage it is only an explicit mount point;
   fnOS volume registration is not implemented.
@@ -227,12 +294,14 @@ The default deployment explicitly avoids:
   errors
 - forging licenses, bypassing login or replacing authorization components
 
-### Experimental virtual-volume exception (default off)
+### Experimental virtual-volume exception (block-device simulation off by default)
 
 The project deliberately keeps “make fnOS see a virtual local volume” as an
 experimental capability for researching the minimal local-volume dependency
-of the file manager and Application Center. It is separate from the default
-security model, default-off, and allowed only in disposable test containers:
+of the file manager and Application Center. This exception covers
+**in-container block-device-level simulation**: it is separate from the
+default security model, off by default, and allowed only in disposable test
+containers with explicit opt-in:
 
 - It may simulate `/sys/block`, dm/LVM names, PARTUUIDs, mount state and
   capacity inside the container namespace so fnOS treats virtual entries as
@@ -245,10 +314,13 @@ security model, default-off, and allowed only in disposable test containers:
 - No promise of real block I/O, `trimafs`/`/fs` semantics, Application Center
   installation, or Photos/Media availability.
 
-The stage-A read-only metadata PoC is implemented by the default-off
-`fnos_bridge` loopback proxy. It does not enter `/sys`, create block devices
-or add container capabilities. See [docs/bridge.md](docs/bridge.md) for
-operation and provider extension, and [docs/virtual-volume.md](docs/virtual-volume.md)
+The stage-A read-only metadata PoC is implemented by the default-on
+`fnos_bridge` loopback proxy, provisioned by `start` as an in-container
+systemd service. It only rewrites JSON-RPC metadata: it does not enter
+`/sys`, create block devices or add container capabilities. The
+block-device-level simulation described above remains off by default and
+unimplemented. See [docs/bridge.md](docs/bridge.md) for operation and
+provider extension, and [docs/virtual-volume.md](docs/virtual-volume.md)
 for the security boundaries, failure conditions and rollback.
 
 Other constraints already applied:
@@ -288,15 +360,25 @@ src/fnos_container/
   rootfs.py                     # RootFS analysis, compatibility patches, image import
   runtime.py                    # Podman/Docker invocation wrapper
   config.py                     # local configuration
+  simulation.py                 # in-container simulation service install/status/uninstall
+  volume_compat.py              # volume-semantics shim build, injection and status
   cli.py                        # command-line entry point
 src/fnos_bridge/
   protocol.py                   # HTTP/WebSocket framing and RPC parsing
   proxy.py                      # loopback reverse proxy and response rewriting
   providers.py                  # extensible system/storage simulation providers
+  service.py                    # standalone bridge process used by managed mode
+src/fnos_client/
+  crypto.py                     # RSA/AES/HMAC login envelope (stdlib only)
+  ws.py                         # minimal WebSocket client
+  client.py                     # login, reqid/backId, signed RPC
+  appcenter.py                  # Application Center REST client (never prints tokens)
+  cli.py                        # probe / login / rpc commands
 src/compat/
-  storage_compat.c              # experimental volume-probe shim (not built or enabled by default)
-docs/                           # architecture, dependency, bridge, storage and mount notes
-tests/                          # unit tests
+  storage_compat.c              # read-only volume probe (analysis only)
+  volume_semantics.c            # opt-in trash/ACL shim (default off)
+docs/                           # architecture, dependency, bridge, storage, mount and testing notes
+tests/                          # unit tests plus the opt-in live login test
 ```
 
 ## Development and testing
@@ -307,15 +389,27 @@ python3 -m unittest discover -s tests -v
 ```
 
 Tests do not need the official ISO: ISO parsing tests use synthetic directory
-records, and configuration/runtime tests use plain data. The repository
-currently contains **39 unit tests**, including compatibility-bridge protocol,
-provider and proxy-helper tests.
+records, configuration/runtime tests use plain data, and login-protocol tests
+use a mock fnOS WebSocket server that performs the full RSA/AES/HMAC flow. The
+repository currently contains **78 unit tests**, including compatibility-bridge
+protocol, provider, proxy-helper, login-client, Application Center client,
+simulation-unit and loopback-probe tests.
 
-Cross-distribution CLI testing (measured on 2026-11-16):
+The live login test is skipped unless configured:
 
-- Debian 12 base image (`python:3.11-slim-bookworm`): 23 unit tests passed;
-- Ubuntu 24.04 with Python 3: 23 unit tests passed;
-- Fedora host: 23 unit tests passed.
+```bash
+FNOS_URL=http://127.0.0.1:5666 FNOS_USER=ywpc FNOS_PASSWORD='***' \
+  python3 -m unittest tests.test_live_login -v
+```
+
+See [docs/testing.md](docs/testing.md) for the tool and protocol details.
+
+Cross-distribution CLI testing (measured on 2026-11-16, when the suite had
+23 tests):
+
+- Debian 12 base image (`python:3.11-slim-bookworm`): 23 tests passed;
+- Ubuntu 24.04 with Python 3: 23 tests passed;
+- Fedora host: 23 tests passed.
 
 GitHub Actions also runs the same test suite on Debian 12, Ubuntu 24.04 and
 Fedora. These results only verify CLI/config compatibility across
@@ -331,8 +425,10 @@ storage experiments have so far only been performed on Fedora Server + Podman.
 - fnOS 1.2.1000 has no official directory-backed storage interface:
   `stor.create` accepts only disks/RAID, and the remote driver set has no
   `local`. Binding a host directory to `/vol01` is not recognized as a volume;
-  a `mount` record also appears as “removed” because local-volume validation
-  depends on LVM/dm block devices.
+  without the simulation bridge a `mount` record also appears as “removed”
+  because local-volume validation depends on LVM/dm block devices. The default
+  metadata bridge only changes what the frontend displays, not this real
+  backend decision.
 - `src/compat/storage_compat.c` is a diagnostic probe for disposable
   instances only. Intercepting `is_trim_storage` alone does not create a
   normal volume: fnOS enumerates volumes from `/sys/block` block devices, and
@@ -345,15 +441,19 @@ storage experiments have so far only been performed on Fedora Server + Podman.
   creation and LVM are unverified; device-mapper is a host-global resource, so
   rootful loop cannot guarantee all operations stay inside a dedicated image
   and is not the default.
-- The default-off compatibility bridge synthesizes or rewrites JSON-RPC
-  metadata through a loopback HTTP/WebSocket proxy. Stage A verified that the
-  settings page loads and the storage page shows a read-only `/vol1`. It does
-  not simulate `/sys/block`, create block devices, mount anything or run LVM,
-  and is not a production storage or Application Center promise. See
+- The metadata simulation bridge is enabled by default and synthesizes or
+  rewrites JSON-RPC metadata through an in-container loopback HTTP/WebSocket
+  proxy. Stage A verified that System Settings loads completely, the desktop
+  and storage page no longer report “removed”, and a read-only `/vol1` is
+  visible. It only simulates metadata: it does not simulate `/sys/block`,
+  create block devices, mount anything or run LVM, and is not a production
+  storage, file-manager or volume-install promise. See
   [docs/bridge.md](docs/bridge.md) and [docs/virtual-volume.md](docs/virtual-volume.md).
 - The local volume is only a read-only metadata PoC. The file manager still
-  calls `file.lsDir`/`file.ls`, which return “no available storage”; Application
-  Center installation and Photos/Media therefore remain unverified. The
+  calls `file.lsDir`/`file.ls`, which return “no available storage”. The
+  Application Center REST flow is verified (an official `install_type=root`
+  app can be downloaded, installed, started, stopped and uninstalled), but the
+  Web UI click path, volume-type apps and Photos/Media remain unverified. The
   existing experiments do not prove that every containerization path is
   impossible; `/fs` aggregation remains a separate problem.
 - Remote mounts use rclone/FUSE. Rootless containers need
@@ -362,11 +462,10 @@ storage experiments have so far only been performed on Fedora Server + Podman.
   individually verified.
 - The file manager still says “no storage created” even when the bridge shows
   a virtual volume on the settings page; the remote-mount category works.
-- Application Center loads the app list, but installation requires selecting
-  a storage volume; whether a remote mount can serve as an installation
-  volume, and how installation behaves with limited local volumes, is
-  unverified. Photos, Media and other features depending on storage and
-  download sources are similarly unverified.
+- Application Center's REST flow is verified: an official `install_type=root`
+  app can be downloaded, installed, started, stopped and uninstalled. The Web
+  UI click path, volume-type apps, remote mounts as installation volumes, and
+  Photos/Media remain unverified.
 - In-container “uptime” and similar system information may show host data
   (shared `/proc`).
 - The self-signed HTTPS certificate must be trusted manually. For production,

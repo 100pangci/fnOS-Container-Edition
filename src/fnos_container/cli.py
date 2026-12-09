@@ -32,6 +32,7 @@ from .rootfs import (
 from .runtime import (
     RunSpec,
     build_run_args,
+    container_inspect,
     container_state,
     detect_runtime,
     image_exists,
@@ -40,6 +41,17 @@ from .runtime import (
     run,
     runtime_version,
     seed_volume,
+)
+from .simulation import (
+    install as install_simulation,
+    status as simulation_status,
+)
+from .volume_compat import (
+    build_shim,
+    ensure_shim,
+    install_shim,
+    shim_status,
+    uninstall_shim,
 )
 
 PROG = "fnos-container"
@@ -243,9 +255,97 @@ def _load_cfg(args):
     return cfgmod.load(Path(args.config).expanduser() if args.config else None)
 
 
+def _simulation_settings(cfg) -> tuple:
+    port = cfg.simulation_port
+    if not isinstance(port, int) or not 1024 <= port <= 65535:
+        raise ValueError("simulation_port must be an integer in 1024..65535")
+    if port in (5666, 5667):
+        raise ValueError("simulation_port must not be 5666 or 5667 (used by nginx)")
+    mount = cfg.simulation_volume_mount
+    if re.fullmatch(r"/vol[1-9][0-9]*", mount or "") is None:
+        raise ValueError("simulation_volume_mount must be /volN (N >= 1)")
+    return port, mount
+
+
+def _apply_storage_simulation(cfg, runtime: str, *, announce: bool = True) -> bool:
+    """Install/verify the in-container metadata simulation bridge."""
+    if not cfg.storage_simulation:
+        return True
+    try:
+        port, mount = _simulation_settings(cfg)
+    except ValueError as exc:
+        eprint(f"错误：{exc}")
+        return False
+    if announce:
+        eprint(
+            f"启用存储模拟：容器内 {mount} 将以正常卷元数据呈现；"
+            f"HTTP 端口 {cfg.http_port} 将发布到容器内桥接端口 {port}。"
+        )
+    try:
+        info = install_simulation(
+            cfg.container_name, runtime=runtime, port=port, volume_mount=mount,
+        )
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        eprint(f"错误：存储模拟服务安装失败：{exc}")
+        return False
+    if announce:
+        print(f"存储模拟: {info['action']} ({info['service']}, pid={info['pid']})")
+    if not info.get("active"):
+        eprint("错误：存储模拟服务未处于 active，浏览器仍会看到未模拟的存储状态。")
+        return False
+    return True
+
+
+def _published_container_port(runtime: str, container: str, host_port: int):
+    """Return the container port published on ``host_port``, if inspectable."""
+    info = container_inspect(runtime, container)
+    bindings = (info.get("HostConfig") or {}).get("PortBindings") or {}
+    for key, values in bindings.items():
+        target = key.split("/", 1)[0]
+        if not target.isdigit():
+            continue
+        for item in values or []:
+            if str(item.get("HostPort", "")) == str(host_port):
+                return int(target)
+    return None
+
+
+def _apply_volume_semantics(cfg, runtime: str, *, announce: bool = True) -> bool:
+    """Install/verify the opt-in shim when ``volume_semantics`` is enabled.
+
+    Everything runs inside the container: a shared object under
+    /usr/local/lib/fnos-container, a systemd drop-in for trim_main.service and
+    one service restart.  No host mount, block device or SELinux change.
+    """
+    if not cfg.volume_semantics:
+        return True
+    if announce:
+        eprint(
+            "启用卷语义兼容（回收站/ACL）：将向 trim_main.service 注入 shim 并"
+            "重启该服务，进行中的 Web/WebSocket 会话会短暂中断。"
+        )
+    try:
+        info = ensure_shim(cfg.container_name, runtime=runtime)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        eprint(f"错误：卷语义兼容安装失败：{exc}")
+        return False
+    if announce:
+        print(f"卷语义兼容: {info['action']} ({info['shim']})")
+    if not info.get("loaded_in_process"):
+        eprint("错误：shim 已安装但未加载到 trim 进程，回收站/ACL 不会生效。")
+        return False
+    return True
+
+
 def cmd_start(args) -> int:
     cfg = _load_cfg(args)
     runtime = detect_runtime(args.runtime or cfg.runtime)
+    if cfg.storage_simulation:
+        try:
+            _simulation_settings(cfg)
+        except ValueError as exc:
+            eprint(f"错误：{exc}")
+            return 9
     if not image_exists(runtime, cfg.image):
         eprint(f"错误：镜像不存在: {cfg.image}\n请先运行 `{PROG} build <fnos.iso> --tag {cfg.image}`")
         return 4
@@ -267,6 +367,8 @@ def cmd_start(args) -> int:
         "trim-var": "/usr/trim/var",
         "trim-logs": "/usr/trim/logs",
     }
+    if cfg.persist_apps:
+        seeds["apps"] = "/usr/local/apps"
     for sub, target in seeds.items():
         host = cfg.data_path / sub
         if host.exists() and any(host.iterdir()):
@@ -315,6 +417,7 @@ def cmd_start(args) -> int:
         http_port=cfg.http_port,
         https_port=cfg.https_port,
         extra_ports=cfg.extra_ports,
+        container_http_port=cfg.simulation_port if cfg.storage_simulation else 5666,
         volumes=cfg.volume_specs(),
         environment={"container": "podman"},
         ulimit_core_zero=cfg.ulimit_core_zero,
@@ -327,12 +430,17 @@ def cmd_start(args) -> int:
     cid = (proc.stdout or "").strip()[:12]
     print(f"容器已启动: {cid}")
 
+    if cfg.storage_simulation and not _apply_storage_simulation(cfg, runtime):
+        return 9
+    if cfg.volume_semantics and not _apply_volume_semantics(cfg, runtime):
+        return 9
+
     if args.wait:
         deadline = time.time() + args.wait
         url = f"http://127.0.0.1:{cfg.http_port}/"
         while time.time() < deadline:
             try:
-                with urllib.request.urlopen(url, timeout=3) as resp:
+                with _open_loopback(url) as resp:
                     if resp.status in (200, 302):
                         print(f"Web 已就绪: {url}")
                         return 0
@@ -355,8 +463,21 @@ def cmd_stop(args) -> int:
 def cmd_restart(args) -> int:
     cfg = _load_cfg(args)
     runtime = detect_runtime(args.runtime or cfg.runtime)
+    want = cfg.simulation_port if cfg.storage_simulation else 5666
+    published = _published_container_port(runtime, cfg.container_name, cfg.http_port)
+    if published is not None and published != want:
+        eprint(
+            f"错误：容器当前的 HTTP 端口发布为 5666->{published}，与"
+            f"`storage_simulation={'true' if cfg.storage_simulation else 'false'}`"
+            f" 所需的 {want} 不一致。请运行 `{PROG} start --replace` 重建容器。"
+        )
+        return 9
     run([runtime, "restart", "-t", str(args.timeout), cfg.container_name], check=False)
     print("已重启")
+    if cfg.storage_simulation and not _apply_storage_simulation(cfg, runtime):
+        return 9
+    if cfg.volume_semantics and not _apply_volume_semantics(cfg, runtime):
+        return 9
     return 0
 
 
@@ -365,8 +486,34 @@ def cmd_status(args) -> int:
     runtime = detect_runtime(args.runtime or cfg.runtime)
     state = container_state(runtime, cfg.container_name)
     web = _web_status(cfg.http_port)
+    semantics = {"enabled": cfg.volume_semantics}
+    simulation = {
+        "enabled": cfg.storage_simulation,
+        "container_http_port": cfg.simulation_port if cfg.storage_simulation else 5666,
+        "published_container_port": _published_container_port(
+            runtime, cfg.container_name, cfg.http_port),
+    }
+    if state.get("status") == "running":
+        try:
+            semantics["shim"] = shim_status(cfg.container_name, runtime=runtime)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            semantics["error"] = str(exc)
+        if cfg.storage_simulation:
+            try:
+                simulation["service"] = simulation_status(
+                    cfg.container_name, runtime=runtime)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                simulation["error"] = str(exc)
     if args.json:
-        print(json.dumps({"container": state, "web": web, "image": cfg.image}, indent=2, ensure_ascii=False))
+        simulation["effective"] = (
+            simulation["published_container_port"] == simulation["container_http_port"]
+        )
+        print(json.dumps(
+            {"container": state, "web": web, "image": cfg.image,
+             "storage_simulation": simulation, "volume_semantics": semantics},
+            indent=2,
+            ensure_ascii=False,
+        ))
         return 0
     print(f"镜像: {cfg.image}")
     print(f"容器: {cfg.container_name}  状态: {state['status']}")
@@ -374,13 +521,45 @@ def cmd_status(args) -> int:
         print(f"PID: {state['pid']}")
     print(f"Web: http://127.0.0.1:{cfg.http_port}/  ({web})")
     print(f"HTTPS: https://127.0.0.1:{cfg.https_port}/")
+    if cfg.storage_simulation:
+        svc = simulation.get("service") or {}
+        published = simulation.get("published_container_port")
+        expected = simulation["container_http_port"]
+        effective = published == expected
+        print(
+            "存储模拟: 已启用"
+            f"  期望容器端口: {expected}"
+            f"  实际发布: {published if published is not None else '未知'}"
+            f"  服务: {'active' if svc.get('active') else 'inactive'}"
+        )
+        if published is not None and not effective:
+            print(
+                "警告: HTTP 端口仍直连 nginx，模拟未生效。"
+                f"请运行 `{PROG} start --replace` 重建容器。"
+            )
+    else:
+        print("存储模拟: 未启用（存储页可能显示“已移除”，系统信息可能报网络异常）")
+    if cfg.volume_semantics:
+        shim = semantics.get("shim") or {}
+        active = shim.get("loaded_in_process")
+        print(f"卷语义兼容: 已启用  运行中加载: {'是' if active else '否'}")
+    else:
+        print("卷语义兼容: 未启用（回收站/原生 ACL 需显式开启）")
     return 0
+
+
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _open_loopback(url: str, timeout: float = 3):
+    """Open a loopback URL without consulting http_proxy/https_proxy."""
+    return _LOOPBACK_OPENER.open(url, timeout=timeout)
 
 
 def _web_status(port: int) -> str:
     url = f"http://127.0.0.1:{port}/"
     try:
-        with urllib.request.urlopen(url, timeout=3) as resp:
+        with _open_loopback(url) as resp:
             return f"HTTP {resp.status}"
     except (urllib.error.URLError, OSError):
         return "不可达"
@@ -404,11 +583,12 @@ def _loopback_host(host: str) -> bool:
 
 
 def cmd_bridge(args) -> int:
-    """Run the experimental compatibility bridge on loopback.
+    """Run the compatibility bridge in the foreground for debugging.
 
-    This command is intentionally explicit: the bridge is not started by
-    ``start`` or installed as a service.  It only rewrites JSON-RPC metadata;
-    it never opens block devices or changes SELinux.
+    Managed deployments are provisioned separately by ``start`` as an
+    in-container systemd service; this command installs nothing.  Virtual-volume
+    metadata is on by default (disable with ``--no-virtual-volume``).  It only
+    rewrites JSON-RPC metadata; it never opens block devices or changes SELinux.
     """
     import asyncio
 
@@ -527,6 +707,53 @@ def cmd_doctor(args) -> int:
     return 0 if all(c["ok"] for c in checks) else 1
 
 
+def cmd_compat_build(args) -> int:
+    output = Path(args.output)
+    path = build_shim(output, cc=args.cc)
+    print(f"已构建兼容 shim: {path}")
+    return 0
+
+
+def cmd_compat_install(args) -> int:
+    if not args.no_restart:
+        eprint(
+            f"提示：安装将为 {args.service} 注入 LD_PRELOAD 并重启该服务，"
+            "进行中的 Web/WebSocket 会话会短暂中断（容器本身不重启）。"
+        )
+    info = install_shim(
+        args.container,
+        runtime=args.runtime,
+        service=args.service,
+        shim=Path(args.shim) if args.shim else None,
+        restart=not args.no_restart,
+        cc=args.cc,
+    )
+    print(json.dumps(info, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_compat_uninstall(args) -> int:
+    info = uninstall_shim(
+        args.container,
+        runtime=args.runtime,
+        service=args.service,
+        restart=not args.no_restart,
+        remove_shim=args.remove_shim,
+    )
+    print(json.dumps(info, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_compat_status(args) -> int:
+    info = shim_status(args.container, runtime=args.runtime, service=args.service)
+    if args.json:
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+        return 0
+    for key, value in info.items():
+        print(f"{key}: {value}")
+    return 0
+
+
 def _selinux_mode() -> str:
     try:
         return subprocess.run(["getenforce"], capture_output=True, text=True, timeout=5).stdout.strip() or "unknown"
@@ -638,7 +865,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--listen", default="127.0.0.1:5668", help="桥监听地址，仅允许回环")
     p.add_argument("--upstream-host", default="127.0.0.1")
     p.add_argument("--upstream-port", type=int, default=0, help="默认使用配置中的 http_port")
-    p.add_argument("--virtual-volume", action="store_true", help="启用只读虚拟卷元数据")
+    p.add_argument(
+        "--virtual-volume",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="只读虚拟卷元数据（默认启用；用 --no-virtual-volume 关闭）",
+    )
     p.add_argument("--volume-name", default="vol1")
     p.add_argument("--volume-mount", default="/vol1")
     p.add_argument("--volume-size", type=int, default=8 * 1024**3)
@@ -647,6 +879,45 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--interface-mac", default="02:00:00:00:00:01")
     p.add_argument("-v", "--verbose", action="store_true")
     p.set_defaults(func=cmd_bridge, runtime=None)
+
+    p = sub.add_parser(
+        "compat",
+        help="卷语义兼容 shim（实验性：删除拦截/回收站、POSIX ACL mask 修复）",
+    )
+    compat = p.add_subparsers(dest="compat_command", required=True)
+
+    q = compat.add_parser("build", help="构建 volume_semantics.so")
+    q.add_argument("--output", default="volume_semantics.so")
+    q.add_argument("--cc", help="指定 C 编译器（默认 cc/gcc/clang）")
+    q.set_defaults(func=cmd_compat_build)
+
+    q = compat.add_parser(
+        "install",
+        help="把 shim 安装到已运行的容器并为单个 systemd 服务启用",
+    )
+    q.add_argument("--container", required=True)
+    q.add_argument("--runtime", choices=["podman", "docker"])
+    q.add_argument("--service", default="trim_main.service")
+    q.add_argument("--shim", help="使用预先构建的 .so（默认现场构建）")
+    q.add_argument("--no-restart", action="store_true", help="只写配置，不重启服务")
+    q.add_argument("--cc", help="指定 C 编译器（默认 cc/gcc/clang）")
+    q.set_defaults(func=cmd_compat_install)
+
+    q = compat.add_parser("uninstall", help="移除 drop-in（可选删除 .so）")
+    q.add_argument("--container", required=True)
+    q.add_argument("--runtime", choices=["podman", "docker"])
+    q.add_argument("--service", default="trim_main.service")
+    q.add_argument("--no-restart", action="store_true")
+    q.add_argument("--remove-shim", action="store_true")
+    q.set_defaults(func=cmd_compat_uninstall)
+
+    q = compat.add_parser("status", help="查看 shim 安装与加载状态")
+    q.add_argument("--container", required=True)
+    q.add_argument("--runtime", choices=["podman", "docker"])
+    q.add_argument("--service", default="trim_main.service")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_compat_status)
+
     return parser
 
 

@@ -1,0 +1,167 @@
+# 标准化真实登录与 RPC 测试
+
+fnOS 的 Web 登录不是普通 HTTP 表单：它通过 `/websocket?type=main` 完成
+RSA + AES 信封登录，之后的每个业务请求还要用服务器下发的 `secret` 做
+HMAC-SHA256 签名。手写一次性脚本容易在密钥编码、`si`、`reqid`、响应解密
+等细节上出错，因此仓库把整条流程收敛为可复用的 `fnos_client` 包和
+`fnos-client` 命令。
+
+本工具只用于测试与自动化验证：
+
+- 不修改 fnOS 二进制、数据库或授权状态；
+- 不保存密码、`secret`、`longToken`；
+- 只连接调用方显式指定的 URL（默认 `http://127.0.0.1:5666`）。
+
+## 已确认的协议（fnOS 1.2.1000）
+
+1. 建立 WebSocket：`/websocket?type=main`。
+2. 无签名请求 `util.crypto.getRSAPub`，响应包含 PEM 公钥 `pub` 和连接级
+   `si`；必要时再调用 `util.getSI`。
+3. 客户端生成 32 字符随机 key（`0-9a-zA-Z`）、16 字节随机 IV：
+   - `rsa` = base64(RSA PKCS#1 v1.5(公钥, key))；当前前端 `v` 字段为空；
+   - `aes` = base64(AES-256-CBC(JSON 登录载荷, key=key 的 UTF-8 字节, iv))。
+4. 登录载荷：`user`、`password`、`deviceName`、`deviceType`、`stay`、`did`、
+   `si`、`reqid`、`req: "user.login"`。
+5. 外层请求：`{"req":"encrypted","iv":...,"rsa":...,"aes":...}`。
+6. 成功响应含 `token`、`longToken`、`uid`、`admin`、`machineId`，以及
+   **AES 加密的 `secret`**。`secret` 的明文是原始 HMAC 密钥字节，不是文本；
+   客户端以其 base64 形式保存。
+7. 后续请求：`base64(HMAC-SHA256(JSON, base64_decode(secret))) + JSON`。
+8. `reqid` 为 8 位十六进制秒 + 16 位 `backId` + 4 位计数器。服务器会在通知
+   中下发自己的 `backId`，客户端自动采用。
+
+`util.crypto.getRSAPub`、`util.getSI` 是不签名请求；`user.login`、
+`user.tokenLogin`、`user.authToken`、两步验证相关请求按前端逻辑签名并带
+`si`；存储/文件类普通请求只签名。
+
+## 命令行
+
+密码只从环境变量或文件读取，避免出现在进程参数和 shell 历史中。
+
+```bash
+# 只验证 RSA 公钥接口，不需要密码
+PYTHONPATH=src python3 -m fnos_client --url http://127.0.0.1:5666 probe
+
+# 真实登录，输出脱敏摘要
+FNOS_PASSWORD='***' PYTHONPATH=src python3 -m fnos_client \
+  --url http://127.0.0.1:5666 --user ywpc login
+
+# 登录后调用任意已签名的 JSON-RPC
+PYTHONPATH=src python3 -m fnos_client \
+  --url http://127.0.0.1:5666 --user ywpc --password-file /run/secrets/fnos \
+  rpc stor.listStor
+
+# 带参数
+PYTHONPATH=src python3 -m fnos_client ... rpc file.lsDir \
+  --params '{"path":"/vol1"}'
+```
+
+安装为包后可直接使用 `fnos-client`：
+
+```bash
+pip install -e .
+fnos-client --url http://127.0.0.1:5666 probe
+```
+
+全局参数（`--url`、`--user`、`--password-env`、`--password-file`、`--insecure`、
+`--json` 等）必须写在子命令之前。默认密码环境变量为 `FNOS_PASSWORD`，
+`--password-file -` 从标准输入读取首行。
+
+退出码：
+
+| 码 | 含义 |
+|---|---|
+| 0 | 成功 |
+| 2 | 登录失败或连接/协议错误 |
+| 3 | 账户需要两步验证（响应含 ticket） |
+
+## Python API
+
+```python
+import asyncio
+from fnos_client import FnOSClient, login_and_call
+
+async def main():
+    async with FnOSClient("http://127.0.0.1:5666") as client:
+        login = await client.login("ywpc", "***")
+        print(login.summary())          # 不包含 token/secret 原文
+        reply = await client.request("stor.listStor")
+        print(reply)
+
+    result = await login_and_call(
+        "http://127.0.0.1:5666", "ywpc", "***",
+        ["stor.listStor", ("file.lsDir", {"path": "/vol1"})],
+    )
+
+asyncio.run(main())
+```
+
+模块位置：
+
+- `src/fnos_client/crypto.py`：DER/SPKI 解析、RSA PKCS#1 v1.5 与
+  OAEP-SHA-256、AES-256-CBC、HMAC 签名；
+- `src/fnos_client/ws.py`：最小 WebSocket 客户端，帧实现复用
+  `fnos_bridge.protocol`；
+- `src/fnos_client/client.py`：登录、`reqid`/`backId`、签名请求、
+  响应 `aes` 字段解密；
+- `src/fnos_client/appcenter.py`：应用中心 REST 客户端
+  （`AppCenterClient`）；
+- `src/fnos_client/cli.py`：`probe` / `login` / `rpc`。
+
+全部只依赖 Python 标准库，可在最小 CI 镜像和容器内运行。
+
+## 自动化测试
+
+离线测试（默认运行，不需要 fnOS）：
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+包含 AES 标准向量、RSA 往返、DER 解析、HMAC 构造，以及一个实现服务端
+半边的模拟 WebSocket 服务器（公钥下发、信封解密、`secret` 加密、
+签名校验），覆盖登录成功、错误密码和 `probe`。
+
+真实环境测试（默认跳过）：
+
+```bash
+FNOS_URL=http://127.0.0.1:5666 FNOS_USER=ywpc FNOS_PASSWORD='***' \
+  python3 -m unittest tests.test_live_login -v
+```
+
+如果使用 pytest，可把同样的环境变量传给 `pytest tests/test_live_login.py`。
+
+## 验证记录
+
+2026-12-09，Fedora 45 + rootless Podman + SELinux Enforcing，
+容器 `fnos-test`（fnOS 1.2.1000）：
+
+- `probe`：真实服务器返回 RSA 公钥与 `si`；
+- 错误密码：服务器成功解密信封后返回业务错误，说明 RSA/AES/`si` 封装正确；
+- 正确密码：`user.login` 成功，返回 `token`、`longToken`、AES 加密
+  `secret`；
+- `user.info`：HMAC 签名被接受，返回 uid 1000、管理员组等信息；
+- 账户密码哈希在测试后已恢复原值，临时密码文件已删除。
+
+## 应用中心
+
+登录取得 token 后，`fnos_client.AppCenterClient` 可调用应用中心 REST：
+列表、下载、安装、状态轮询、启动/停止与卸载。请求字段、状态码与验证结果
+见 [app-center.md](app-center.md)。
+
+只读的真实环境检查（不下载、不安装）：
+
+```bash
+FNOS_LIVE_APPCENTER=1 FNOS_URL=http://127.0.0.1:5666 \
+  FNOS_USER=ywpc FNOS_PASSWORD='***' \
+  python3 -m unittest tests.test_live_appcenter -v
+```
+
+## 安全注意事项
+
+- 不要把密码写入仓库、命令行参数、CI 日志或 Issue；使用环境变量或
+  临时文件（权限 0600），测试后删除。
+- 默认只连接 `127.0.0.1`；如需连接远端，请自行确认网络与证书风险，
+  自签名证书使用 `--insecure` 会关闭校验。
+- 本工具不保存会话材料；每次调用都会重新登录。
+- 该项目永远不会为了“让测试通过”而伪造登录、授权或文件操作结果。

@@ -34,7 +34,10 @@ def _data_response(request: Dict, method: str, data: Dict, **fields) -> Dict:
 class BridgeState:
     """Mutable configuration shared by providers."""
 
-    virtual_volume: bool = False
+    # Enabled by default: stage-A metadata simulation is the bridge's normal
+    # behaviour.  Callers can still pass False (or --no-virtual-volume) to run
+    # only the network/sysinfo providers.
+    virtual_volume: bool = True
     volume_name: str = "vol1"
     volume_id: int = 1
     volume_mount: str = "/vol1"
@@ -220,6 +223,7 @@ class StorageProvider(Provider):
             "stor.calcSpace",
             "stor.state",
             "stor.state2",
+            "stor.general",
             "stor.getStorGeneral",
         )
 
@@ -228,6 +232,7 @@ class StorageProvider(Provider):
             "stor.listStor",
             "stor.state",
             "stor.state2",
+            "stor.general",
             "stor.getStorGeneral",
         )
 
@@ -298,6 +303,38 @@ class StorageProvider(Provider):
             "quota": 0,
         }
 
+    def _general_entry(self, state: BridgeState) -> Dict:
+        """Entry for ``stor.general`` (desktop/status-bar storage list).
+
+        The real backend reports the bind-mounted directory as
+        ``{"removed": 1}``.  The frontend derives "normal" from
+        ``mountpoint === /volN`` and a falsy ``removed`` flag.
+        """
+        volume = self._volume(state)
+        return {
+            "storId": volume["storId"],
+            "uuid": volume["uuid"],
+            "name": volume["name"],
+            "comment": "container-dir",
+            "mountpoint": volume["mountpoint"],
+            "mountPoint": volume["mountPoint"],
+            "level": volume["level"],
+            "diskType": volume["diskType"],
+            "tagStatus": volume["tagStatus"],
+            "removed": 0,
+            "readOnly": volume["readOnly"],
+            "fssize": volume["fssize"],
+            "frsize": volume["frsize"],
+            "degraded": 0,
+            "arrayState": "",
+            "inSyncDisks": [],
+            "spareDisks": [],
+            "raidDisks": [],
+            "activeDisks": [],
+            "disk": [],
+            "md": [],
+        }
+
     def immediate(self, method, request, state):
         if not self.active(state):
             return None
@@ -313,6 +350,8 @@ class StorageProvider(Provider):
             return [_ok(request, method, state=[self._state_entry(state)])]
         if method == "stor.state2":
             return [_ok(request, method, state=[self._state_entry(state)])]
+        if method == "stor.general":
+            return [_ok(request, method, array=[self._general_entry(state)])]
         if method == "stor.getStorGeneral":
             return [_ok(request, method, array=[self._volume(state)])]
         return None

@@ -32,6 +32,7 @@ Changelog = "https://github.com/100pangci/fnOS-Container-Edition/blob/main/CHANG
 
 [project.scripts]
 fnos-container = "fnos_container.cli:main"
+fnos-client = "fnos_client.cli:main"
 
 [tool.setuptools]
 license-files = ["LICENSE"]
