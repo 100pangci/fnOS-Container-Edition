@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Unit tests for the ISO9660/Rock Ridge reader (no real image needed)."""
 
 import struct

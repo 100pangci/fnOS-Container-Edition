@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Local deployment configuration for fnOS-Container."""
 
 from __future__ import annotations

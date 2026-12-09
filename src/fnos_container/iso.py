@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Minimal ISO 9660 / Rock Ridge reader for fnOS installer images.
 
 Only the subset needed to locate and stream the fnOS rootfs payload is

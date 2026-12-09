@@ -6,9 +6,13 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -29,5 +33,7 @@ jobs:
             fi
           fi
           python3 --version
+      - name: Byte-compile sources
+        run: python3 -m compileall -q src
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -v

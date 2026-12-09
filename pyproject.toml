@@ -8,15 +8,37 @@ version = "0.1.0"
 description = "Run the official fnOS userspace as an OCI container without a virtual machine"
 readme = "README.md"
 requires-python = ">=3.9"
-license = {text = "TBD"}
-authors = [{name = "fnOS-Container contributors"}]
+license = {text = "MPL-2.0"}
+authors = [{name = "100pangci", email = "100pangci@users.noreply.github.com"}]
+keywords = ["fnOS", "container", "podman", "docker", "OCI", "NAS"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: System Administrators",
+  "License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: System :: Software Distribution",
+  "Topic :: System :: Systems Administration",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/100pangci/fnOS-Container-Edition"
+Repository = "https://github.com/100pangci/fnOS-Container-Edition"
+Issues = "https://github.com/100pangci/fnOS-Container-Edition/issues"
+Changelog = "https://github.com/100pangci/fnOS-Container-Edition/blob/main/CHANGELOG.md"
 
 [project.scripts]
 fnos-container = "fnos_container.cli:main"
+
+[tool.setuptools]
+license-files = ["LICENSE"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src"]

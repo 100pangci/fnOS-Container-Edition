@@ -1,0 +1,411 @@
+# fnOS-Container
+
+[![unit-tests](https://github.com/100pangci/fnOS-Container-Edition/actions/workflows/tests.yml/badge.svg)](https://github.com/100pangci/fnOS-Container-Edition/actions/workflows/tests.yml)
+[![License: MPL-2.0](https://img.shields.io/badge/License-MPL_2.0-brightgreen.svg)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](pyproject.toml)
+
+[中文 README](README.md)
+
+Run the official fnOS userspace as an OCI container **without QEMU/KVM,
+VirtualBox or any other virtual machine**. The project converts an official
+fnOS ISO that you obtained yourself into a container image, so the full fnOS
+userland can run under Docker or Podman on the host Linux kernel.
+
+The goal is to keep the fnOS web desktop, accounts, file manager, application
+center and native application ecosystem while isolating bare-metal
+dependencies on kernel modules, block devices and hardware behind the container
+boundary.
+
+> **Important notice**
+>
+> - This is an independent community experiment. It is **not** an official
+>   fnOS project and is not affiliated with or endorsed by the fnOS vendor.
+>   “fnOS” and “飞牛” are trademarks of their respective owners.
+> - Only original code, build tooling, configuration templates and
+>   documentation are distributed here. **No proprietary fnOS binaries,
+>   RootFS, system images or OCI images containing them are included.**
+> - You must obtain the official ISO from official channels and use it
+>   locally.
+> - No hardware virtualization (QEMU, KVM, VirtualBox, etc.) is used.
+> - The project does not replace, forge or bypass licenses or
+>   authentication.
+> - The container never automatically formats disks, changes partitions or
+>   rebuilds RAID arrays. Destructive storage operations are out of scope.
+> - You are responsible for complying with the fnOS license and local law.
+>   Whether running fnOS in a container is permitted is your decision.
+
+## Status
+
+Stage 1 (container boot, web UI and accounts) works. Some capabilities are
+still under development:
+
+| Capability | Status |
+|---|---|
+| Read official ISO, locate `trimfs.tgz` | Verified |
+| Stream-rebuild an OCI image from the ISO | Verified / regression-tested |
+| systemd as PID 1 | Verified |
+| Web desktop (5666/5667) | Verified |
+| Initialization and administrator account | Verified |
+| Login, desktop, persistence across restarts | Verified |
+| CLI `start` data-volume seeding and `restart` | Verified |
+| Full storage volumes in the file manager | Incomplete (WebDAV remote mount verified; read-only loop access verified in a restricted rootful container; native fnOS local volumes not verified) |
+| Virtual local-volume metadata (stage A) | Experimental and default-off; settings page shows a read-only `/vol1`, file manager not connected |
+| Remote mount (WebDAV client) | Verified (opt-in FUSE; mount, read and write succeed) |
+| SMB / NFS / WebDAV share export | Partially verified (SMB can list shares; read/write blocked by `trim_perms`); WebDAV service not listening; NFS disabled |
+| Application Center FPK installation | Not verified (app list loads; installation requires a local `volumeID`, and remote mounts cannot substitute) |
+| fnOS Photos / Media | Not verified (depends on storage volumes and thumbnails) |
+| Nested Docker | Disabled in stage 1 |
+| Kernel / boot upgrades | Unsupported (shared host kernel) |
+
+See [docs/architecture.md](docs/architecture.md) and
+[docs/dependency-analysis.md](docs/dependency-analysis.md) for the detailed
+analysis, and [docs/remote-mount.md](docs/remote-mount.md) for remote-mount
+configuration. The documentation is currently written in Chinese.
+
+## Requirements
+
+- A Linux host. Fedora Server (SELinux Enforcing) or Debian/Ubuntu are
+  recommended.
+- Podman (preferred) or Docker; Podman requires cgroup v2.
+- For rootless Podman, subordinate UID/GID ranges in `/etc/subuid` and
+  `/etc/subgid`.
+- Python 3.9+ (the CLI uses only the standard library and has no third-party
+  runtime dependencies).
+- Disk space: the ISO is about 3 GiB; the imported image plus data usually
+  needs 15 GiB or more.
+- An official fnOS x86_64 ISO obtained by you.
+
+## Quick start
+
+Run these commands from the repository root. First inspect the image:
+
+```bash
+./fnos-container inspect /path/to/fnos_Mainland-PE_x86_1.2.1000_3039.iso
+```
+
+Analyze the RootFS payload (streams `trimfs.tgz` without modifying the ISO):
+
+```bash
+./fnos-container inspect /path/to/fnos.iso --rootfs --json
+```
+
+Build the OCI image. The build happens locally and writes no fnOS files into
+the repository:
+
+```bash
+./fnos-container build /path/to/fnos.iso \
+  --tag localhost/fnos-rootfs:1.2.1000 \
+  --workdir /var/tmp/fnos-build
+```
+
+Initialize the local configuration (defaults to
+`~/.config/fnos-container/config.json`):
+
+```bash
+./fnos-container init --image localhost/fnos-rootfs:1.2.1000
+```
+
+Start the container:
+
+```bash
+./fnos-container start --wait 120
+```
+
+Then open:
+
+- HTTP: `http://127.0.0.1:5666/`
+- HTTPS: `https://127.0.0.1:5667/` (self-signed certificate; trust it manually)
+
+The first visit opens the `/system` initialization page, where you create the
+super-administrator account. After that you can log in to the desktop.
+
+### Experimental compatibility bridge (default off)
+
+The stage-A system-status and read-only virtual-volume metadata are provided
+by a separate loopback proxy. `start` does not enable it automatically:
+
+```bash
+podman exec fnos sh -lc \
+  'mkdir -p /vol1 && printf "bridge read-only volume\n" > /vol1/README.txt'
+
+./fnos-container bridge --upstream-port 5666 --virtual-volume
+```
+
+Then open `http://127.0.0.1:5668/`. This mode fixes the blank “local system
+information” page and shows a read-only `/vol1` on the storage page. The file
+manager and application installation are still not connected. See
+[docs/bridge.md](docs/bridge.md) for the boundaries and extension model.
+
+## CLI commands
+
+| Command | Description |
+|---|---|
+| `inspect <iso>` | Validate the ISO; show version, payload size and SHA-256 |
+| `inspect <iso> --rootfs` | Stream-analyze `trimfs.tgz` (distribution, architecture, service files, fstab) |
+| `build <iso>` | Repack the RootFS, inject the compatibility layer, `podman import` as an OCI image |
+| `init` | Create the local deployment configuration |
+| `start` | Create and start the container; optional `--wait` for web readiness |
+| `stop` / `restart` | Stop/restart the container |
+| `status` | Show container and image status |
+| `logs` | View container logs |
+| `doctor` | Check runtime, rootless mode, cgroups, SELinux, ports, subuid, etc. |
+| `bridge` | Start the default-off compatibility bridge (system status and read-only virtual-volume metadata) |
+
+Show full options:
+
+```bash
+./fnos-container --help
+./fnos-container build --help
+```
+
+## Configuration
+
+See [examples/config.json](examples/config.json). The default location is
+`~/.config/fnos-container/config.json`:
+
+```json
+{
+  "version": 1,
+  "image": "localhost/fnos-rootfs:1.2.1000",
+  "container_name": "fnos",
+  "hostname": "fnos",
+  "http_port": 5666,
+  "https_port": 5667,
+  "data_dir": "/home/user/.local/share/fnos-container",
+  "runtime": null,
+  "extra_ports": [],
+  "persist_postgres": true,
+  "persist_trim_etc": true,
+  "persist_trim_var": true,
+  "persist_trim_logs": true,
+  "persist_docker": false,
+  "selinux_relabel": true,
+  "ulimit_core_zero": true,
+  "media_mounts": [],
+  "storage_mode": "none",
+  "loop_device": "",
+  "loop_allow_sys_admin": false,
+  "fuse_remote_mount": false
+}
+```
+
+- `data_dir` persists PostgreSQL, `/usr/trim/etc`, `/usr/trim/var`, logs and
+  related directories.
+- `media_mounts` bind-mounts host directories into the container, e.g.
+  `"/srv/media:/vol01"`. At this stage it is only an explicit mount point;
+  fnOS volume registration is not implemented.
+- With `selinux_relabel`, data volumes get the `:Z` label. If a host
+  directory is shared with other host services, use `:z` or manage labels
+  yourself and assess the security impact.
+- `ulimit_core_zero` prevents crashed container services from generating
+  cores, which would otherwise trigger host `systemd-coredump` and SELinux
+  denials.
+- `storage_mode` defaults to `none`. `loop` only passes a `/dev/loopN` that
+  you already bound on the host into the container and adds `CAP_SYS_ADMIN`.
+  The CLI never runs `losetup`, `mkfs` or LVM. This mode requires rootful
+  Podman, `loop_allow_sys_admin: true`, and accepts only `/dev/loopN` (host
+  disks are rejected). Read-only loop access has been verified on the host and
+  in a restricted rootful container; native fnOS recognition, volume creation
+  and LVM are not verified. See
+  [docs/rootful-loop-storage.md](docs/rootful-loop-storage.md). This is not
+  the default deployment.
+- `fuse_remote_mount` defaults to false. When true, the CLI passes the host
+  `/dev/fuse` and `CAP_SYS_ADMIN` so that fnOS “Remote Mount” can mount
+  SMB/WebDAV/FTP/SFTP/NFS through rclone/FUSE. The CLI never creates or mounts
+  remote storage; configuration stays in the fnOS UI. WebDAV read/write has
+  been verified under rootless Podman. Requires host FUSE support; the
+  capability is high-risk and off by default.
+
+## Security model
+
+The default deployment explicitly avoids:
+
+- `--privileged`
+- exposing the host `/run/podman/podman.sock` or `/var/run/docker.sock` to fnOS
+- mounting host block devices or `/dev/mem`
+- disabling SELinux or modifying host global SELinux policy to “silence”
+  errors
+- forging licenses, bypassing login or replacing authorization components
+
+### Experimental virtual-volume exception (default off)
+
+The project deliberately keeps “make fnOS see a virtual local volume” as an
+experimental capability for researching the minimal local-volume dependency
+of the file manager and Application Center. It is separate from the default
+security model, default-off, and allowed only in disposable test containers:
+
+- It may simulate `/sys/block`, dm/LVM names, PARTUUIDs, mount state and
+  capacity inside the container namespace so fnOS treats virtual entries as
+  local volumes.
+- Simulated objects must be in-container virtual devices; host block devices
+  must never be passed in, taken over or formatted.
+- No host partitioning, formatting, LVM or device-mapper operations.
+- No disabling SELinux, loading policy modules or changing host file labels.
+- No forging licenses, login or authorization state.
+- No promise of real block I/O, `trimafs`/`/fs` semantics, Application Center
+  installation, or Photos/Media availability.
+
+The stage-A read-only metadata PoC is implemented by the default-off
+`fnos_bridge` loopback proxy. It does not enter `/sys`, create block devices
+or add container capabilities. See [docs/bridge.md](docs/bridge.md) for
+operation and provider extension, and [docs/virtual-volume.md](docs/virtual-volume.md)
+for the security boundaries, failure conditions and rollback.
+
+Other constraints already applied:
+
+- Startup links for services that would modify host partitions, MAC
+  addresses, GPIO, fans or LEDs are removed.
+- No proprietary fnOS kernel modules (`trimafs2`) are loaded.
+- Services that would crash-loop or depend on missing kernel capabilities are
+  disabled, with reasons recorded in `/etc/fnos-container/compat.json`.
+- Data directories are persisted as needed; accounts and configuration survive
+  restarts.
+
+## How the build works
+
+1. Read ISO9660 + Rock Ridge directly, locate `trimfs.tgz`, and never copy or
+   modify the original ISO.
+2. Stream-unpack `trimfs.tgz` and inject the compatibility layer:
+   - rewrite `/etc/fstab` to remove the `trimafs` mount;
+   - remove systemd wants links that would cause host side effects or crash
+     loops in the container;
+   - mask `upower.service`;
+   - restrict permissions on `lshw` and `dmidecode`;
+   - create `/proc`, `/sys`, `/dev`, `/run` and other runtime directories;
+   - write `/etc/fnos-container/compat.json` recording every change.
+3. Recompress and stream into `podman import`, set `/sbin/init` as the entry
+   point and `SIGRTMIN+3` as the stop signal, and record source ISO/payload
+   SHA-256 labels.
+4. Emit a build manifest for auditing source and patches.
+
+## Repository layout
+
+```
+fnos-container                  # repository-local launcher
+pyproject.toml                  # Python package configuration
+src/fnos_container/
+  iso.py                        # ISO9660/Rock Ridge reader
+  rootfs.py                     # RootFS analysis, compatibility patches, image import
+  runtime.py                    # Podman/Docker invocation wrapper
+  config.py                     # local configuration
+  cli.py                        # command-line entry point
+src/fnos_bridge/
+  protocol.py                   # HTTP/WebSocket framing and RPC parsing
+  proxy.py                      # loopback reverse proxy and response rewriting
+  providers.py                  # extensible system/storage simulation providers
+src/compat/
+  storage_compat.c              # experimental volume-probe shim (not built or enabled by default)
+docs/                           # architecture, dependency, bridge, storage and mount notes
+tests/                          # unit tests
+```
+
+## Development and testing
+
+```bash
+python3 -m pytest        # if pytest is installed
+python3 -m unittest discover -s tests -v
+```
+
+Tests do not need the official ISO: ISO parsing tests use synthetic directory
+records, and configuration/runtime tests use plain data. The repository
+currently contains **39 unit tests**, including compatibility-bridge protocol,
+provider and proxy-helper tests.
+
+Cross-distribution CLI testing (measured on 2026-11-16):
+
+- Debian 12 base image (`python:3.11-slim-bookworm`): 23 unit tests passed;
+- Ubuntu 24.04 with Python 3: 23 unit tests passed;
+- Fedora host: 23 unit tests passed.
+
+GitHub Actions also runs the same test suite on Debian 12, Ubuntu 24.04 and
+Fedora. These results only verify CLI/config compatibility across
+distributions, **not** real fnOS container operation. Real fnOS boot, login and
+storage experiments have so far only been performed on Fedora Server + Podman.
+
+## Known limitations
+
+- A shared host kernel means fnOS kernel modules, kernel upgrades and hardware
+  management are unavailable.
+- The missing `trimafs` makes the `/fs` aggregate view unavailable; directory
+  bind mounts and the diagnostic compatibility shim are not substitutes.
+- fnOS 1.2.1000 has no official directory-backed storage interface:
+  `stor.create` accepts only disks/RAID, and the remote driver set has no
+  `local`. Binding a host directory to `/vol01` is not recognized as a volume;
+  a `mount` record also appears as “removed” because local-volume validation
+  depends on LVM/dm block devices.
+- `src/compat/storage_compat.c` is a diagnostic probe for disposable
+  instances only. Intercepting `is_trim_storage` alone does not create a
+  normal volume: fnOS enumerates volumes from `/sys/block` block devices, and
+  the predicate actually receives names such as `nvme0n1` and `zram0`. The
+  probe is not part of the default build and is not a production
+  compatibility layer.
+- The default deployment does not forge block devices. No usable rootless
+  local-volume path has been found. Read-only loop access works on the host
+  and in a restricted rootful container, but native fnOS recognition, volume
+  creation and LVM are unverified; device-mapper is a host-global resource, so
+  rootful loop cannot guarantee all operations stay inside a dedicated image
+  and is not the default.
+- The default-off compatibility bridge synthesizes or rewrites JSON-RPC
+  metadata through a loopback HTTP/WebSocket proxy. Stage A verified that the
+  settings page loads and the storage page shows a read-only `/vol1`. It does
+  not simulate `/sys/block`, create block devices, mount anything or run LVM,
+  and is not a production storage or Application Center promise. See
+  [docs/bridge.md](docs/bridge.md) and [docs/virtual-volume.md](docs/virtual-volume.md).
+- The local volume is only a read-only metadata PoC. The file manager still
+  calls `file.lsDir`/`file.ls`, which return “no available storage”; Application
+  Center installation and Photos/Media therefore remain unverified. The
+  existing experiments do not prove that every containerization path is
+  impossible; `/fs` aggregation remains a separate problem.
+- Remote mounts use rclone/FUSE. Rootless containers need
+  `fuse_remote_mount` so the CLI passes `/dev/fuse` and `CAP_SYS_ADMIN`.
+  WebDAV read/write is verified; SMB/FTP/SFTP/NFS remote mounts are not
+  individually verified.
+- The file manager still says “no storage created” even when the bridge shows
+  a virtual volume on the settings page; the remote-mount category works.
+- Application Center loads the app list, but installation requires selecting
+  a storage volume; whether a remote mount can serve as an installation
+  volume, and how installation behaves with limited local volumes, is
+  unverified. Photos, Media and other features depending on storage and
+  download sources are similarly unverified.
+- In-container “uptime” and similar system information may show host data
+  (shared `/proc`).
+- The self-signed HTTPS certificate must be trusted manually. For production,
+  terminate TLS at a reverse proxy.
+
+## Security reporting
+
+Please **do not** report security vulnerabilities in public issues. Use
+GitHub private vulnerability reporting:
+
+<https://github.com/100pangci/fnOS-Container-Edition/security/advisories/new>
+
+This project involves high-risk opt-in capabilities such as `CAP_SYS_ADMIN`,
+`/dev/fuse` and read-only loop devices. Include the configuration, host
+environment and reproduction steps. See [SECURITY.md](SECURITY.md).
+
+## Contributing
+
+Issues, compatibility reports and code are welcome. Read
+[CONTRIBUTING.md](CONTRIBUTING.md) first.
+
+- Do not upload proprietary fnOS files, RootFS, images or keys to the
+  repository, issues or pull requests.
+- Do not write personal data, host paths, intranet addresses or proxy
+  configuration into generic files.
+- Code changes need tests; run `python3 -m unittest discover -s tests -v`
+  before submitting.
+- Changes involving storage writes, block devices, `CAP_SYS_ADMIN` or SELinux
+  must explain the threat model and rollback in the pull request.
+
+## License
+
+This project is licensed under the
+[Mozilla Public License 2.0](LICENSE) (MPL-2.0).
+
+MPL-2.0 is file-level weak copyleft: modified MPL source files must remain
+available under MPL-2.0, while other files may be combined under different
+licenses. Keep `LICENSE` and the license notices in source files when
+redistributing.
+
+The project comes with no warranty. You assume the risks of using fnOS images,
+container runtimes and high-risk capabilities.

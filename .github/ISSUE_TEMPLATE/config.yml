@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞 / Security vulnerability
+    url: https://github.com/100pangci/fnOS-Container-Edition/security/advisories/new
+    about: 请使用 GitHub 私密漏洞报告，不要开公开 Issue。
+  - name: 使用与兼容性说明 / Usage notes
+    url: https://github.com/100pangci/fnOS-Container-Edition/blob/main/README.md
+    about: 先阅读 README、SECURITY.md 与 docs/ 下的限制说明。

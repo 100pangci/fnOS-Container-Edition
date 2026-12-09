@@ -1,0 +1,49 @@
+name: 功能建议 / Feature request
+description: 提出新功能、兼容性改进或文档改进
+title: "[Feature] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先阅读 README 的“安全模型”和“已知限制”。本项目默认拒绝会引入
+        `--privileged`、宿主容器 socket、宿主块设备或关闭 SELinux 的方案。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决的问题
+      description: 当前哪里不方便或不可用？请描述实际场景，而不是只给方案。
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议方案
+      description: 你希望如何实现？是否涉及存储写入、块设备、FUSE 或 capability？
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 替代方案
+      description: 是否考虑过其他路径？为什么更合适？
+
+  - type: textarea
+    id: risks
+    attributes:
+      label: 安全与兼容性影响
+      description: 说明新增权限、宿主副作用、SELinux 影响、回滚方式与验证计划。
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已阅读 README 的安全模型与已知限制。
+          required: true
+        - label: 我没有在 Issue 中粘贴 fnOS 专有文件、镜像、账户或密钥。
+          required: true

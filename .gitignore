@@ -77,6 +77,18 @@ venv/
 node_modules/
 npm-debug.log*
 
+# --- 本地工具与临时产物 ---
+.claude/
+.work-*/
+*.so
+*.o
+*.a
+*.bundle
+*.prof
+.coverage
+htmlcov/
+.benchmarks/
+
 # --- 编辑器/系统 ---
 .vscode/
 .idea/

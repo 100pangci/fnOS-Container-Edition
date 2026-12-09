@@ -1,0 +1,88 @@
+name: 缺陷报告 / Bug report
+description: 报告可复现的缺陷、兼容性问题或文档错误
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢报告。请先确认：
+        - 这是本项目代码或配置的问题，而不是 fnOS 本体、Podman/Docker、内核或 SELinux 的问题；
+        - 已搜索过现有 Issue；
+        - **不要**粘贴 fnOS 专有文件、RootFS、镜像、账户名、内网地址、代理配置、证书或密钥。
+
+        安全漏洞请使用私密报告，不要开公开 Issue。
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 发生了什么？你期望的结果是什么？
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 请给出最小可复现的命令、配置和操作顺序。
+      placeholder: |
+        1. ./fnos-container init ...
+        2. ./fnos-container start ...
+        3. 打开 ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 项目版本
+      description: 输出来自 `./fnos-container --version` 或 commit hash。
+    validations:
+      required: true
+
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: 容器运行时
+      options:
+        - Podman（rootless）
+        - Podman（rootful）
+        - Docker
+        - 两者均可复现
+    validations:
+      required: true
+
+  - type: input
+    id: host
+    attributes:
+      label: 宿主环境
+      description: 发行版与内核版本、cgroup 版本、SELinux 状态。不要填写主机名或个人路径。
+      placeholder: "例如：Debian 12，6.x 内核，cgroup v2，SELinux disabled"
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: 相关配置
+      description: 粘贴经过脱敏的 `config.json` 片段或 CLI 参数。
+      render: json
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与输出
+      description: 相关命令输出、`./fnos-container logs` 或兼容桥 `-v` 日志。
+      render: text
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已删除账户名、主机名、内网地址、代理配置、证书和密钥。
+          required: true
+        - label: 我没有上传 fnOS 专有文件、RootFS 或镜像。
+          required: true
+        - label: 我已搜索现有 Issue，未找到相同问题。
+          required: true

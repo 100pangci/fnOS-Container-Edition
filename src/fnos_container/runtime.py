@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Container runtime detection and helpers (Podman first, Docker compatible)."""
 
 from __future__ import annotations
