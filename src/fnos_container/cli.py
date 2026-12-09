@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """fnos-container command line interface."""
 
 from __future__ import annotations
@@ -6,6 +7,7 @@ import argparse
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -384,6 +386,91 @@ def _web_status(port: int) -> str:
         return "不可达"
 
 
+def _parse_hostport(value: str, default_host: str = "127.0.0.1") -> tuple:
+    value = value.strip()
+    if value.startswith("["):
+        host, _, port = value[1:].partition("]:")
+        if not port:
+            raise ValueError(f"invalid address: {value!r}")
+        return host, int(port)
+    if ":" in value:
+        host, port = value.rsplit(":", 1)
+        return host or default_host, int(port)
+    return default_host, int(value)
+
+
+def _loopback_host(host: str) -> bool:
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def cmd_bridge(args) -> int:
+    """Run the experimental compatibility bridge on loopback.
+
+    This command is intentionally explicit: the bridge is not started by
+    ``start`` or installed as a service.  It only rewrites JSON-RPC metadata;
+    it never opens block devices or changes SELinux.
+    """
+    import asyncio
+
+    from fnos_bridge import BridgeProxy, BridgeState, ProviderRegistry, default_providers
+
+    upstream_host = args.upstream_host or "127.0.0.1"
+    if args.upstream_port:
+        upstream_port = args.upstream_port
+    else:
+        cfg = _load_cfg(args)
+        upstream_port = cfg.http_port
+    listen_host, listen_port = _parse_hostport(args.listen)
+    if not _loopback_host(listen_host):
+        raise ValueError("bridge 只允许监听回环地址（127.0.0.1/localhost/::1）")
+    if not _loopback_host(upstream_host):
+        raise ValueError("bridge 的 upstream 只允许是回环 fnOS 端口")
+
+    mount = args.volume_mount
+    if ".." in Path(mount).parts or mount.startswith("/dev"):
+        raise ValueError("--volume-mount 不能包含 .. 或指向 /dev")
+    match = re.fullmatch(r"/vol([1-9][0-9]*)", mount)
+    if match is None:
+        raise ValueError("--volume-mount 必须是容器内的 /volN（N 为正整数，例如 /vol1）")
+    volume_id = int(match.group(1))
+
+    state = BridgeState(
+        virtual_volume=args.virtual_volume,
+        volume_name=args.volume_name,
+        volume_id=volume_id,
+        volume_mount=mount,
+        volume_size=args.volume_size,
+        volume_read_only=True,
+        interface_name=args.interface_name,
+        interface_address=args.interface_address,
+        interface_mac=args.interface_mac,
+    )
+    registry = ProviderRegistry(default_providers(state))
+    proxy = BridgeProxy(
+        listen_host,
+        listen_port,
+        upstream_host,
+        upstream_port,
+        registry,
+        state,
+        verbose=args.verbose,
+    )
+
+    async def _run():
+        try:
+            await proxy.serve_forever()
+        except asyncio.CancelledError:
+            pass
+        finally:
+            await proxy.close()
+
+    try:
+        asyncio.run(_run())
+    except KeyboardInterrupt:
+        print("\n已停止。")
+    return 0
+
+
 def cmd_logs(args) -> int:
     cfg = _load_cfg(args)
     runtime = detect_runtime(args.runtime or cfg.runtime)
@@ -542,6 +629,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--runtime", choices=["podman", "docker"])
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser(
+        "bridge",
+        help="启动兼容桥（实验性、默认关闭；模拟系统状态与只读虚拟卷元数据）",
+    )
+    p.add_argument("--config")
+    p.add_argument("--listen", default="127.0.0.1:5668", help="桥监听地址，仅允许回环")
+    p.add_argument("--upstream-host", default="127.0.0.1")
+    p.add_argument("--upstream-port", type=int, default=0, help="默认使用配置中的 http_port")
+    p.add_argument("--virtual-volume", action="store_true", help="启用只读虚拟卷元数据")
+    p.add_argument("--volume-name", default="vol1")
+    p.add_argument("--volume-mount", default="/vol1")
+    p.add_argument("--volume-size", type=int, default=8 * 1024**3)
+    p.add_argument("--interface-name", default="eth0")
+    p.add_argument("--interface-address", default="192.0.2.10")
+    p.add_argument("--interface-mac", default="02:00:00:00:00:01")
+    p.add_argument("-v", "--verbose", action="store_true")
+    p.set_defaults(func=cmd_bridge, runtime=None)
     return parser
 
 

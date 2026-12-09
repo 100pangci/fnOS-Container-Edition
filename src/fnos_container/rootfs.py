@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """fnOS RootFS inspection and OCI import helpers."""
 
 from __future__ import annotations
@@ -111,8 +112,8 @@ FSTAB_CONTENT = """\
 # fnOS-Container: the host owns block devices and partition tables.
 # The upstream image mounts the proprietary `trimafs` aggregate filesystem
 # on /fs, which requires fnOS' own kernel module.  Containers share the host
-# kernel, so that mount is intentionally disabled and the storage
-# compatibility layer provides /fs and /vol* through bind mounts instead.
+# kernel, so that mount is intentionally disabled. This does not provide
+# a replacement for /fs aggregation or native /vol* storage semantics.
 """
 
 

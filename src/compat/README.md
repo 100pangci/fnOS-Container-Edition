@@ -14,9 +14,19 @@
 非目标：
 
 - 不打开、创建、格式化、分区或重组任何块设备；
-- 不伪造 PARTUUID、LVM 元数据或 `/sys/block`；
+- 本探针本身不伪造 PARTUUID、LVM 元数据或 `/sys/block`；
 - 不修改 fnOS 的二进制文件；
 - 不绕过登录、授权、许可证或账户校验。
+
+## 与虚拟卷实验层的关系
+
+`storage_compat.c` 仍然只是诊断探针，不获得伪造设备的能力。项目另设默认关闭的
+虚拟卷实验层，阶段 A 由回环 JSON-RPC 兼容桥实现只读元数据模拟，不模拟
+`/sys/block`、不创建块设备；它不得传入或接管宿主块设备，不执行宿主
+LVM/格式化，也不关闭 SELinux。该实验层的边界见
+[../../docs/virtual-volume.md](../../docs/virtual-volume.md)，实现见
+[../../docs/bridge.md](../../docs/bridge.md)。探针与实验层不得混用，探针不会
+因为该例外而改变行为。
 
 ## 静态依据
 
@@ -66,9 +76,11 @@ cc -shared -fPIC -O2 -Wall -Wextra \
   记录后，`stor.getUserStorage` 仍返回 `state:"removed"`；
 - `stor_fill_from_db` 只生成“数据库中但设备未挂载”的记录，正常卷由
   `stor_list` → `list_block_device` 从 `/sys/block` 枚举块设备生成；
-- 因此单靠拦截 `is_trim_storage` 不能形成正常卷。要让卷出现，必须伪造
-  `/sys/block` 块设备视图（违反“不伪造块设备”），或让真实宿主块设备通过校验
-  （可能被 fnOS 格式化/接管），两者都不可接受。
+- 因此单靠拦截 `is_trim_storage` 不能形成正常卷。要让卷出现，必须呈现
+  `/sys/block` 块设备视图，或让真实宿主块设备通过校验。默认部署两者都不允许；
+  项目已把“容器内虚拟块设备元数据模拟”作为默认关闭的实验例外，见
+  [../../docs/virtual-volume.md](../../docs/virtual-volume.md)。本探针本身不会
+  伪造该视图，也不应作为生产兼容层。
 
 本探针仅用于诊断，不应编译进发布镜像，也不应作为生产兼容层。后续若采用
 “专用 loop 镜像 + rootful”，需要单独的安全评估和用户授权。

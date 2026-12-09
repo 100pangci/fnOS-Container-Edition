@@ -34,7 +34,7 @@ fnOS 的运行依赖可以分成五层，容器化难度依次上升：
   目录；文件管理器、缩略图、回收站、应用数据目录都可能通过 `/fs` 访问。
 - 当前策略：构建时重写 `/etc/fstab`，移除 `trimafs` 行；不使用 `--privileged`；
   不尝试在宿主加载来源不明的内核模块。
-- 状态：已确认缺失；文件管理器/共享目录的完整替代方案属于第五阶段存储兼容层。
+- 状态：已确认缺失；`/fs` 聚合视图的替代方案尚未完成，目录绑定和本地卷实验都不能替代 `trimafs` 语义。
 
 ### 2.2 `/dev/trim` 与 `sysdiag`
 
@@ -134,15 +134,16 @@ GPIO、PWM 风扇、机箱 LED、MAC 地址修改、Mali GPU 固件、NVIDIA/Int
 fnOS 的存储服务假定卷由内核块设备、分区、文件系统和 `mount` 表共同描述。容器内
 没有这些块设备，因此不能直接复用原生“创建存储空间”流程。
 
-### 4.2 容器兼容策略
+### 4.2 当前存储策略与实验结果
 
-第一阶段：
+当前策略：
 
 1. 构建时移除 `trimafs` fstab 行，避免 `fs.mount` 失败导致 maintenance。
-2. `/fs`、`/vol*` 由宿主目录 bind mount 提供，路径与权限由用户明确配置。
+2. `media_mounts` 可将宿主目录 bind mount 到用户指定的容器路径；这只提供目录访问，
+   不会把目录注册为 fnOS 本地卷，也不会实现 `/fs` 聚合。
 3. 不自动创建、格式化、修复或重建任何存储。
-4. 文件管理器在“未创建存储空间”状态下仍可启动；完整卷注册流程后续通过受控 API
-   或兼容元数据实现。
+4. 文件管理器可在“未创建存储空间”状态下启动。已有实验确认，bind mount、写入
+   `mount` 元数据及单独拦截卷判定函数都不足以形成正常卷；没有已验证的卷注册方案。
 
 实验结果：
 
@@ -184,14 +185,17 @@ fnOS 的存储服务假定卷由内核块设备、分区、文件系统和 `moun
   记录后，`stor.getUserStorage` 仍返回 `state:"removed"`；
 - `stor_fill_from_db` 只生成“数据库中但设备未挂载”的记录，正常卷由
   `stor_list` → `list_block_device` 从 `/sys/block` 枚举块设备生成；
-- 因此只拦截卷判定函数不足以形成正常卷。要形成正常卷必须呈现块设备条目：
-  伪造 `/sys/block` 违反“不伪造块设备”，让真实宿主块设备通过校验则可能被
-  fnOS 格式化/接管，两者都不可接受。
+- 因此只拦截卷判定函数不足以形成正常卷。要形成正常卷必须呈现块设备条目。
+  默认部署不允许伪造 `/sys/block`，也不允许让真实宿主块设备通过校验。项目已把
+  “虚拟卷元数据模拟”明确列为默认关闭的实验例外：只允许在一次性容器命名空间内
+  模拟虚拟块设备、dm/LVM 名称、PARTUUID 与挂载状态，不得传入或接管宿主块设备；
+  边界与失败条件见 [virtual-volume.md](virtual-volume.md)。
 
 即使采用“专用 loop 镜像 + rootful”，仍有一个无法用命名空间隔离的风险：
 
-- fnOS 的本地卷要求 LVM 名称以 `trim_` 开头，因此容器内必须运行
-  `pvcreate`/`vgcreate`/`lvcreate` 或等价的 device-mapper 操作；
+- 已分析的卷识别路径涉及 `trim_` LVM 名称；形成这种设备布局需要 LVM 或
+  等价的 device-mapper 操作，但尚未证明这些操作必须在容器内执行。
+  宿主预建卷能否满足 fnOS 的枚举、挂载和状态恢复仍待验证；
 - device-mapper 是宿主内核的全局资源，LVM 默认扫描宿主 `/dev` 下的 PV/VG；
   容器内创建的 `trim_*` 设备也会出现在宿主 `/dev/mapper`；
 - 可以通过 `lvm.conf` 的 `devices/filter` 限制扫描范围，但无法把 dm 变成
@@ -218,15 +222,26 @@ fnOS 的存储服务假定卷由内核块设备、分区、文件系统和 `moun
 - 因此 FPK 安装需要可用的本地 fnOS 存储卷；飞牛相册/影视作为应用中心应用，
   同样受该限制。
 
-结论：在“共享宿主内核、不伪造块设备、不触碰宿主存储”的约束同时成立时，
-fnOS 的本地存储模型无法安全容器化。要满足文件管理/应用中心/相册影视的完整
-功能，必须放宽至少一项约束，或改用项目明确排除的虚拟机方案。
+结论：已有静态与动态实验尚未找到同时满足“共享宿主内核”与“存储隔离”要求的
+完整本地卷方案。只读 loop 已在宿主及受限 rootful 容器中验证可访问，但 fnOS 是否
+识别该设备、宿主预建卷能否满足枚举与恢复、以及 LVM 操作的影响范围仍未验证。
+因此目前不能承诺文件管理器完整卷、应用中心安装或相册/影视可用，也不能据此断言
+所有容器化路径都不可行。`trimafs` 的 `/fs` 聚合视图仍是独立问题。
+
+项目已刻意保留一个默认关闭的虚拟卷实验层，用于验证“模拟元数据”能否让 fnOS
+把容器目录当作本地卷。阶段 A 已通过回环 JSON-RPC 兼容桥实现只读元数据 PoC：
+设置页“本机信息”正常加载，存储页显示只读 `/vol1`；但文件管理器的
+`file.ls*` 仍由后端返回无存储错误，块设备枚举与 `/fs` 语义也未模拟。它不改变
+上述默认结论，也不是生产方案；允许范围与禁止项见
+[virtual-volume.md](virtual-volume.md)，实现见 [bridge.md](bridge.md)。
 
 后续阶段需要解决：
 
-- 卷注册：兼容层与 `mount`/`user_storage` 元数据的一致性，以及服务重启后的恢复。
-- 能力模型：配额、ACL、SMART、RAID、btrfs 子卷在兼容层下只能降级或标记为不可用。
-- 共享协议：SMB/NFS/WebDAV 的导出路径与认证。
+- 按 [rootful-loop-storage.md](rootful-loop-storage.md) 先核查启动存储行为，再以
+  只读专用 loop 观察 fnOS 原生枚举；任何存储初始化和写入实验另行评估。
+- 本地卷路线成立后，再验证卷状态、`/volNN` 读写、重启恢复及应用中心安装。
+- 独立评估 `/fs` 聚合、权限、文件事件、缩略图和回收站是否有可行替代方案。
+- 共享协议继续验证服务导出路径与认证；SMB 当前仅验证列举，匿名读写受 `trim_perms` 限制。
 
 ### 4.3 数据库持久化
 
@@ -295,6 +310,8 @@ fnOS 的本地存储模型无法安全容器化。要满足文件管理/应用�
 | 宿主 `/run/podman/podman.sock` | 控制宿主容器 | **禁止** |
 | `/dev/kvm`、`/dev/mem` | 虚拟化/物理内存 | **禁止** |
 | 宿主块设备 `/dev/sd*`、`/dev/nvme*` | 存储管理 | **禁止** |
+| JSON-RPC 元数据合成/改写 | 兼容桥（阶段 A） | **默认关闭**；仅在一次性容器的实验模式下显式运行，只读 PoC 已验证；不进入 `/sys`、不创建块设备，详见 [bridge.md](bridge.md) |
+| 虚拟 `/sys/block`、dm/LVM 名称、PARTUUID 元数据 | 虚拟卷实验层（阶段 A 未使用） | **默认禁止**；仅在默认关闭、一次性容器的实验模式下允许，尚未实现；不得接管宿主块设备，详见 [virtual-volume.md](virtual-volume.md) |
 | `CAP_SYS_ADMIN` | 挂载/命名空间管理 | **默认禁止**；仅 `fuse_remote_mount=true` 时授予，用于 FUSE 远程挂载（已验证 WebDAV） |
 | `/dev/fuse` | rclone/FUSE 远程挂载 | 仅 `fuse_remote_mount=true` 时传入；rootless + `CAP_SYS_ADMIN` 下已验证 WebDAV 读写 |
 | `--ulimit core=0:0` | 阻止崩溃服务生成 core 并触发宿主 coredump 处理 | 采用 |
@@ -313,7 +330,7 @@ core 会被拒绝（`signull`）；`upowerd` 的 remount、`lshw` 的目录读�
 
 | 项目 | 状态 | 证据 |
 |---|---|---|
-| 跨发行版 CLI 单元测试 | 已验证（CLI 层） | Debian 12 基座、Ubuntu 24.04、Fedora 宿主各 20 个测试通过；不代表 fnOS 完整运行 |
+| 跨发行版 CLI 单元测试 | 已验证（CLI 层） | Debian 12 基座、Ubuntu 24.04、Fedora 宿主各 23 个测试通过；不代表 fnOS 完整运行 |
 | ISO/Rock Ridge 解析 | 已验证 | `inspect --rootfs` 正确输出载荷、版本、内核、fstab |
 | 从 ISO 重建镜像 | 已验证 | build2 镜像启动成功，初始化/登录/桌面通过 |
 | systemd PID 1 启动 | 已验证 | 核心服务 active |
@@ -322,7 +339,7 @@ core 会被拒绝（`signull`）；`upowerd` 的 remount、`lshw` 的目录读�
 | 登录与桌面 | 已验证 | test-user / tester 均可进入桌面 |
 | 重启持久化 | 已验证 | 重启后登录成功 |
 | SELinux 弹窗 | 已止血 | 禁用触发源 + core=0；未关闭 Enforcing |
-| 文件管理器/本地卷 | 未完成 | 显示「未创建存储空间」 |
+| 文件管理器/本地卷 | 未完成 | 显示「未创建存储空间」；受限 rootful 容器只读 loop 访问已验证，fnOS 原生识别与卷创建未验证 |
 | 远程挂载（WebDAV 客户端） | 已验证 | rootless + `/dev/fuse` + `CAP_SYS_ADMIN`；`compat-remote` 挂载、读取、写入成功 |
 | SMB/NFS/WebDAV 共享导出 | 部分验证 | SMB 可列共享/目录，匿名读写被 `trim_perms` 拒绝；NFS 已禁用；WebDAV 共享服务未监听 5005/5006（未配置共享） |
 | 应用中心安装 | 未验证 | 应用列表可加载；安装请求要求本地 `volumeID`，远程挂载（`cloud_%d`）不能替代 |
@@ -332,10 +349,13 @@ core 会被拒绝（`signull`）；`upowerd` 的 remount、`lshw` 的目录读�
 
 ## 9. 后续工作
 
-1. 存储兼容层：已确认 bind mount 与 `mount` 元数据不足以形成正常卷；目录型官方
-   接口不存在。远程挂载（WebDAV 客户端）已在 opt-in FUSE 模式下验证，后续扩展
-   SMB/FTP/SFTP/NFS 远程挂载；本地卷仍评估 rootful + loop 或宿主侧导出。
-2. 应用中心 FPK 安装所需的路径、权限与网络，以及远程挂载是否可作为安装卷。
+1. 本地卷：已确认 bind mount、`mount` 元数据和单独的判定函数拦截不足以形成正常卷；
+   目录型官方接口不存在。受限容器只读 loop 访问已验证，下一步按
+   [rootful-loop-storage.md](rootful-loop-storage.md) 观察 fnOS 原生枚举；LVM 初始化和
+   存储写入仍未验证。远程挂载的 WebDAV 客户端已在 opt-in FUSE 模式下验证，SMB/FTP/
+   SFTP/NFS 远程挂载尚待逐一验证。
+2. 本地卷路径成立后，再验证应用中心 FPK 安装所需的路径、权限与网络；远程挂载是否
+   可作为安装卷仍未验证。
 3. 为 SELinux 编写最小策略或文档化容器标签方案，避免依赖禁用服务。
 4. 嵌套 Docker 仅在有明确隔离方案时启用，不暴露宿主 socket。
 5. 升级路径：禁止容器内内核/引导更新，应用与用户空间更新需独立评估。
