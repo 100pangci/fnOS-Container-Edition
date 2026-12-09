@@ -346,6 +346,8 @@ GitHub Actions 也会在 Debian 12、Ubuntu 24.04、Fedora 上运行同一组测
 
 本项目采用 [Mozilla Public License 2.0](LICENSE)（MPL-2.0）。
 
+Copyright © 2026 100pangci 与贡献者。
+
 MPL-2.0 是文件级弱 copyleft：修改的 MPL 源文件需继续以 MPL-2.0 提供，其他文件
 可以与不同许可证组合。分发时请保留 `LICENSE` 与源码文件中的许可证声明。
 

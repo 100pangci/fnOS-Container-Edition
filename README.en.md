@@ -402,6 +402,8 @@ Issues, compatibility reports and code are welcome. Read
 This project is licensed under the
 [Mozilla Public License 2.0](LICENSE) (MPL-2.0).
 
+Copyright © 2026 100pangci and contributors.
+
 MPL-2.0 is file-level weak copyleft: modified MPL source files must remain
 available under MPL-2.0, while other files may be combined under different
 licenses. Keep `LICENSE` and the license notices in source files when
