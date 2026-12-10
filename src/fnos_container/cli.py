@@ -45,13 +45,24 @@ from .runtime import (
 from .simulation import (
     install as install_simulation,
     status as simulation_status,
+    uninstall as uninstall_simulation,
 )
+from .config import RELABLE_OPTIONS
+from .io_uring import ensure_profile as ensure_io_uring_profile
+from .io_uring import probe_upload_service
 from .volume_compat import (
     build_shim,
     ensure_shim,
     install_shim,
     shim_status,
     uninstall_shim,
+)
+from .perm_compat import (
+    DEFAULT_SERVICES as PERM_SERVICES,
+    build_perm_shim,
+    ensure_perm_shim,
+    perm_shim_status,
+    uninstall_perm_shim,
 )
 
 PROG = "fnos-container"
@@ -261,10 +272,7 @@ def _simulation_settings(cfg) -> tuple:
         raise ValueError("simulation_port must be an integer in 1024..65535")
     if port in (5666, 5667):
         raise ValueError("simulation_port must not be 5666 or 5667 (used by nginx)")
-    mount = cfg.simulation_volume_mount
-    if re.fullmatch(r"/vol[1-9][0-9]*", mount or "") is None:
-        raise ValueError("simulation_volume_mount must be /volN (N >= 1)")
-    return port, mount
+    return port, cfg.bridge_volumes()
 
 
 def _apply_storage_simulation(cfg, runtime: str, *, announce: bool = True) -> bool:
@@ -272,24 +280,34 @@ def _apply_storage_simulation(cfg, runtime: str, *, announce: bool = True) -> bo
     if not cfg.storage_simulation:
         return True
     try:
-        port, mount = _simulation_settings(cfg)
+        port, volumes = _simulation_settings(cfg)
     except ValueError as exc:
         eprint(f"错误：{exc}")
         return False
     if announce:
-        eprint(
-            f"启用存储模拟：容器内 {mount} 将以正常卷元数据呈现；"
-            f"HTTP 端口 {cfg.http_port} 将发布到容器内桥接端口 {port}。"
-        )
+        if volumes:
+            mounts = ", ".join(item["mount"] for item in volumes)
+            eprint(
+                f"启用存储模拟：{mounts} 将按真实目录容量呈现；"
+                f"HTTP 端口 {cfg.http_port} 将发布到容器内桥接端口 {port}。"
+            )
+        else:
+            eprint(
+                "存储模拟：未配置目录卷，只提供网络/系统信息桥接；"
+                "存储页不会显示虚构卷。"
+            )
     try:
         info = install_simulation(
-            cfg.container_name, runtime=runtime, port=port, volume_mount=mount,
+            cfg.container_name, runtime=runtime, port=port, volumes=volumes,
         )
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
         eprint(f"错误：存储模拟服务安装失败：{exc}")
         return False
     if announce:
-        print(f"存储模拟: {info['action']} ({info['service']}, pid={info['pid']})")
+        print(
+            f"存储模拟: {info['action']} ({info['service']}, pid={info['pid']}, "
+            f"卷数={len(info.get('volumes') or [])})"
+        )
     if not info.get("active"):
         eprint("错误：存储模拟服务未处于 active，浏览器仍会看到未模拟的存储状态。")
         return False
@@ -310,95 +328,250 @@ def _published_container_port(runtime: str, container: str, host_port: int):
     return None
 
 
-def _apply_volume_semantics(cfg, runtime: str, *, announce: bool = True) -> bool:
-    """Install/verify the opt-in shim when ``volume_semantics`` is enabled.
+def _container_seccomp(runtime: str, container: str):
+    """Return the seccomp profile path configured for ``container``."""
+    info = container_inspect(runtime, container)
+    for item in (info.get("HostConfig") or {}).get("SecurityOpt") or []:
+        key, _, value = str(item).partition("=")
+        if key == "seccomp":
+            return value or None
+    return None
 
-    Everything runs inside the container: a shared object under
-    /usr/local/lib/fnos-container, a systemd drop-in for trim_main.service and
-    one service restart.  No host mount, block device or SELinux change.
+
+def _seccomp_mismatch(runtime: str, container: str, wanted) -> bool:
+    """True when the running container cannot see the intended profile.
+
+    Podman/Docker only apply ``--security-opt seccomp=`` at creation time;
+    ``--replace`` is required to change it.  Comparing realpaths tolerates
+    data_dir relocation.
+    """
+    actual = _container_seccomp(runtime, container)
+    if actual in (None, "unconfined"):
+        # "unconfined" also covers the runtime default; io_uring would be
+        # blocked there, so treat it as a mismatch when a profile is wanted.
+        return bool(wanted)
+    if wanted is None:
+        return True
+    try:
+        return os.path.realpath(actual) != os.path.realpath(str(wanted))
+    except OSError:
+        return True
+
+
+def _actual_mount_map(runtime: str, container: str) -> dict:
+    info = container_inspect(runtime, container)
+    mounts = info.get("Mounts") or []
+    result = {}
+    for mount in mounts:
+        if not isinstance(mount, dict):
+            continue
+        destination = mount.get("Destination")
+        source = mount.get("Source")
+        if isinstance(destination, str) and isinstance(source, str):
+            result[destination] = source
+    return result
+
+
+def _mount_mismatches(runtime: str, cfg) -> list:
+    info = container_inspect(runtime, cfg.container_name)
+    if not info:
+        return [f"容器 {cfg.container_name} 不存在"]
+    actual = _actual_mount_map(runtime, cfg.container_name)
+    expected = cfg.volume_specs()
+    mismatches = []
+    for host, container, _options in expected:
+        source = actual.get(container)
+        if source is None:
+            mismatches.append(f"{container} 未挂载（期望 {host}）")
+        elif os.path.realpath(source) != os.path.realpath(host):
+            mismatches.append(f"{container} 挂载到 {source}（期望 {host}）")
+    expected_targets = {container for _host, container, _options in expected}
+    for destination in actual:
+        if destination.startswith("/vol") and destination not in expected_targets:
+            mismatches.append(f"{destination} 仍被挂载但配置中不存在")
+    return mismatches
+
+
+def _apply_volume_semantics(cfg, runtime: str, *, announce: bool = True) -> bool:
+    """Install/verify the opt-in shims when ``volume_semantics`` is enabled.
+
+    Two shims are managed: the volume semantics shim (trash/ACL) and the
+    permission access shim (the magic ``faccessat`` used by libnperm).  The
+    permission shim is installed after the volume one so its drop-in wins the
+    ``LD_PRELOAD`` key and lists both libraries.
+
+    Everything runs inside the container: shared objects under
+    /usr/local/lib/fnos-container, systemd drop-ins and service restarts.  No
+    host mount, block device or SELinux change.
     """
     if not cfg.volume_semantics:
         return True
     if announce:
         eprint(
-            "启用卷语义兼容（回收站/ACL）：将向 trim_main.service 注入 shim 并"
-            "重启该服务，进行中的 Web/WebSocket 会话会短暂中断。"
+            "启用卷语义兼容（回收站/ACL/权限判定）：将向 trim_main.service 与"
+            " trim_upload.service 注入 shim 并重启这些服务，进行中的"
+            " Web/WebSocket 会话会短暂中断。"
         )
     try:
         info = ensure_shim(cfg.container_name, runtime=runtime)
+        perm_info = ensure_perm_shim(cfg.container_name, runtime=runtime)
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
         eprint(f"错误：卷语义兼容安装失败：{exc}")
         return False
     if announce:
         print(f"卷语义兼容: {info['action']} ({info['shim']})")
+        for service, entry in perm_info["services"].items():
+            print(
+                f"权限兼容: {entry['action']} ({service}, {entry['shim']})"
+            )
     if not info.get("loaded_in_process"):
         eprint("错误：shim 已安装但未加载到 trim 进程，回收站/ACL 不会生效。")
+        return False
+    if not perm_info.get("loaded_in_process"):
+        eprint(
+            "错误：权限 shim 已安装但未加载到目标服务，文件管理器权限判定不会生效。"
+        )
         return False
     return True
 
 
-def cmd_start(args) -> int:
-    cfg = _load_cfg(args)
-    runtime = detect_runtime(args.runtime or cfg.runtime)
-    if cfg.storage_simulation:
-        try:
-            _simulation_settings(cfg)
-        except ValueError as exc:
-            eprint(f"错误：{exc}")
-            return 9
-    if not image_exists(runtime, cfg.image):
-        eprint(f"错误：镜像不存在: {cfg.image}\n请先运行 `{PROG} build <fnos.iso> --tag {cfg.image}`")
-        return 4
-    existing = container_state(runtime, cfg.container_name)
-    if existing["exists"]:
-        eprint(f"容器 {cfg.container_name} 已存在（{existing['status']}）。使用 restart 或 --replace。")
-        if not args.replace:
-            return 5
-        run([runtime, "rm", "-f", cfg.container_name], check=False)
+def _persist_entries(cfg) -> list:
+    """Return (enabled, data subdirectory, container target) entries."""
+    return [
+        (cfg.persist_postgres, "postgresql", "/var/lib/postgresql"),
+        (cfg.persist_trim_etc, "trim-etc", "/usr/trim/etc"),
+        (cfg.persist_trim_var, "trim-var", "/usr/trim/var"),
+        (cfg.persist_trim_logs, "trim-logs", "/usr/trim/logs"),
+        (cfg.persist_docker, "docker", "/var/lib/docker"),
+        (cfg.persist_apps, "apps", "/usr/local/apps"),
+    ]
 
+
+def _prepare_volume_paths(cfg) -> None:
+    """Validate and, where explicitly configured, create host directories.
+
+    Nothing here discovers host disks or changes partitions.  A missing host
+    directory for a read-write volume is created only because the operator put
+    it in the configuration; a read-only volume must already exist.  Existing
+    permissions are never changed silently.
+    """
     cfg.data_path.mkdir(parents=True, exist_ok=True)
-    for host, container, _ in cfg.volume_specs():
-        Path(host).mkdir(parents=True, exist_ok=True)
+    if not os.access(cfg.data_path, os.W_OK | os.X_OK):
+        raise ValueError(f"data directory is not writable: {cfg.data_path}")
 
-    # Seed first-start content from the image where a volume shadows it.
-    seeds = {
-        "postgresql": "/var/lib/postgresql",
-        "trim-etc": "/usr/trim/etc",
-        "trim-var": "/usr/trim/var",
-        "trim-logs": "/usr/trim/logs",
-    }
-    if cfg.persist_apps:
-        seeds["apps"] = "/usr/local/apps"
-    for sub, target in seeds.items():
-        host = cfg.data_path / sub
-        if host.exists() and any(host.iterdir()):
+    for enabled, sub, _target in _persist_entries(cfg):
+        if not enabled:
             continue
+        path = cfg.data_path / sub
+        path.mkdir(parents=True, exist_ok=True)
+        if not path.is_dir():
+            raise ValueError(f"data path is not a directory: {path}")
+
+    volumes = cfg.volume_mounts()
+    for volume in volumes:
+        path = Path(volume.host_path)
+        if path.exists():
+            if not path.is_dir():
+                raise ValueError(
+                    f"volume host path is not a directory: {path} ({volume.mount})"
+                )
+        else:
+            if volume.read_only:
+                raise ValueError(
+                    f"read-only volume host path does not exist: {path} ({volume.mount})"
+                )
+            path.mkdir(parents=True, exist_ok=True, mode=0o755)
+            eprint(f"已创建目录卷宿主目录: {path} -> {volume.mount}")
+        if not os.access(path, os.R_OK | os.X_OK):
+            raise ValueError(
+                f"volume host path is not readable by the current user: "
+                f"{path} ({volume.mount})"
+            )
+        if not volume.read_only and not os.access(path, os.W_OK):
+            raise ValueError(
+                f"volume host path is not writable by the current user: "
+                f"{path} ({volume.mount}); fix ownership/ACL or mount it read-only"
+            )
+        if _selinux_mode() == "Enforcing" and volume.relabel == "none":
+            eprint(
+                f"提示：{volume.mount} 使用 relabel=none；若容器内出现 EACCES，"
+                "应在确认授权后把该卷改为 relabel=private 或由管理员预先设置标签。"
+            )
+
+    # Generic legacy media mounts that are not /volN volumes.
+    volume_mounts = {volume.mount for volume in volumes}
+    for spec in cfg.media_mounts:
+        host_raw, container = cfg._parse_legacy_media(spec)
+        if container in volume_mounts:
+            continue
+        path = Path(host_raw)
+        if path.exists():
+            if not path.is_dir():
+                raise ValueError(f"media mount host path is not a directory: {path}")
+        else:
+            path.mkdir(parents=True, exist_ok=True, mode=0o755)
+            eprint(f"已创建媒体挂载宿主目录: {path}")
+        if not os.access(path, os.R_OK | os.X_OK):
+            raise ValueError(f"media mount host path is not readable: {path}")
+
+
+def _seed_data_dirs(cfg, runtime: str) -> bool:
+    """Seed only enabled persistent directories; failure is fatal."""
+    option = RELABLE_OPTIONS[cfg.persist_relabel]
+    for enabled, sub, target in _persist_entries(cfg):
+        if not enabled:
+            continue
+        host = cfg.data_path / sub
+        if host.exists():
+            if not host.is_dir():
+                eprint(f"错误：数据目录不是目录: {host}")
+                return False
+            try:
+                if any(host.iterdir()):
+                    continue
+            except OSError as exc:
+                eprint(f"错误：无法读取数据目录 {host}: {exc}")
+                return False
         eprint(f"初始化数据目录 {sub} ...")
-        if not seed_volume(runtime, cfg.image, target, str(host)):
-            eprint(f"警告：{sub} 初始化失败，继续")
+        if not seed_volume(runtime, cfg.image, target, str(host), options=option):
+            eprint(
+                f"错误：{sub} 初始化失败。已停止启动，避免运行缺少初始化数据的新容器。"
+            )
+            return False
+    return True
+
+
+def _preflight_start(cfg, runtime: str) -> tuple:
+    """Validate everything that can be checked before touching an old container."""
+    cfg.validate()
+    if not image_exists(runtime, cfg.image):
+        raise RuntimeError(
+            f"镜像不存在: {cfg.image}\n"
+            f"请先运行 `{PROG} build <fnos.iso> --tag {cfg.image}`"
+        )
+    if cfg.storage_simulation:
+        _simulation_settings(cfg)
+    _prepare_volume_paths(cfg)
 
     loop_devices, loop_caps = cfg.storage_devices()
     if loop_devices and is_rootless(runtime):
-        eprint(
-            "错误：storage_mode=loop 需要 rootful Podman/Docker；当前检测到 rootless。\n"
+        raise RuntimeError(
+            "storage_mode=loop 需要 rootful Podman/Docker；当前检测到 rootless。\n"
             "该模式仅用于用户明确接受风险的一次性/专用环境，不是默认部署。"
         )
-        return 7
 
     fuse_devices, fuse_caps = cfg.remote_mount_devices()
     if fuse_devices:
         if not os.path.exists("/dev/fuse"):
-            eprint(
-                "错误：fuse_remote_mount=true 需要宿主提供 /dev/fuse。\n"
+            raise RuntimeError(
+                "fuse_remote_mount=true 需要宿主提供 /dev/fuse。\n"
                 "请确认内核 FUSE 支持已启用；本工具不会加载内核模块或修改宿主。"
             )
-            return 8
         if not os.access("/dev/fuse", os.R_OK | os.W_OK):
-            eprint(
-                "错误：当前用户无法读写 /dev/fuse。\n"
+            raise RuntimeError(
+                "当前用户无法读写 /dev/fuse。\n"
                 "请检查设备权限，或由管理员为运行容器的用户授予访问权限。"
             )
-            return 8
 
     devices = list(loop_devices)
     for device in fuse_devices:
@@ -408,6 +581,38 @@ def cmd_start(args) -> int:
     for capability in fuse_caps:
         if capability not in cap_add:
             cap_add.append(capability)
+    return devices, cap_add
+
+
+def cmd_start(args) -> int:
+    cfg = _load_cfg(args)
+    runtime = detect_runtime(args.runtime or cfg.runtime)
+    try:
+        devices, cap_add = _preflight_start(cfg, runtime)
+    except (ValueError, RuntimeError, OSError) as exc:
+        eprint(f"错误：启动前检查失败：{exc}")
+        return 9
+
+    existing = container_state(runtime, cfg.container_name)
+    if existing["exists"] and not args.replace:
+        eprint(f"容器 {cfg.container_name} 已存在（{existing['status']}）。使用 restart 或 --replace。")
+        return 5
+
+    # Seed before touching any existing container.  A failed seed aborts the
+    # start and leaves the old instance untouched.
+    if not _seed_data_dirs(cfg, runtime):
+        return 10
+
+    seccomp_profile = None
+    if cfg.io_uring:
+        seccomp_profile = ensure_profile(runtime, cfg.data_path)
+        if seccomp_profile is None:
+            eprint(
+                "警告: 无法为容器准备 io_uring seccomp profile；"
+                "上传服务将保持不可用（其余功能不受影响）。"
+            )
+        else:
+            eprint(f"io_uring seccomp profile: {seccomp_profile}")
 
     spec = RunSpec(
         runtime=runtime,
@@ -423,17 +628,52 @@ def cmd_start(args) -> int:
         ulimit_core_zero=cfg.ulimit_core_zero,
         devices=devices,
         cap_add=cap_add,
+        seccomp_profile=str(seccomp_profile) if seccomp_profile else None,
     )
     cmd = build_run_args(spec)
-    eprint("启动: " + " ".join(cmd))
-    proc = run(cmd)
-    cid = (proc.stdout or "").strip()[:12]
-    print(f"容器已启动: {cid}")
 
-    if cfg.storage_simulation and not _apply_storage_simulation(cfg, runtime):
+    backup_name = None
+    if existing["exists"]:
+        if existing.get("running"):
+            stopped = run([runtime, "stop", "-t", "30", cfg.container_name], check=False)
+            if stopped.returncode != 0:
+                eprint("错误：无法停止旧容器，已放弃替换；旧实例保持不变。")
+                return 9
+        backup_name = f"{cfg.container_name}-fnos-backup-{int(time.time())}-{os.getpid()}"
+        renamed = run([runtime, "rename", cfg.container_name, backup_name], check=False)
+        if renamed.returncode != 0:
+            detail = (renamed.stderr or renamed.stdout or "").strip()
+            run([runtime, "start", cfg.container_name], check=False)
+            eprint(f"错误：无法重命名旧容器进行备份：{detail}")
+            return 9
+        eprint(f"旧容器已保留为备份: {backup_name}")
+
+    try:
+        eprint("启动: " + " ".join(cmd))
+        proc = run(cmd)
+        cid = (proc.stdout or "").strip()[:12]
+        print(f"容器已启动: {cid}")
+        if cfg.storage_simulation and not _apply_storage_simulation(cfg, runtime):
+            raise RuntimeError("存储模拟服务安装失败")
+        if cfg.volume_semantics and not _apply_volume_semantics(cfg, runtime):
+            raise RuntimeError("卷语义兼容层安装失败")
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        eprint(f"错误：新容器启动失败：{exc}")
+        run([runtime, "rm", "-f", cfg.container_name], check=False)
+        if backup_name:
+            run([runtime, "rename", backup_name, cfg.container_name], check=False)
+            restored = run([runtime, "start", cfg.container_name], check=False)
+            if restored.returncode == 0:
+                eprint(f"已恢复旧容器 {cfg.container_name}，业务数据未被替换。")
+            else:
+                eprint(
+                    f"警告：旧容器恢复失败；其备份仍为 {backup_name}，"
+                    "请勿删除并检查 `podman ps -a`。"
+                )
         return 9
-    if cfg.volume_semantics and not _apply_volume_semantics(cfg, runtime):
-        return 9
+
+    if backup_name:
+        run([runtime, "rm", "-f", backup_name], check=False)
 
     if args.wait:
         deadline = time.time() + args.wait
@@ -463,6 +703,13 @@ def cmd_stop(args) -> int:
 def cmd_restart(args) -> int:
     cfg = _load_cfg(args)
     runtime = detect_runtime(args.runtime or cfg.runtime)
+    try:
+        cfg.validate()
+        _simulation_settings(cfg) if cfg.storage_simulation else None
+        _prepare_volume_paths(cfg)
+    except (ValueError, RuntimeError, OSError) as exc:
+        eprint(f"错误：重启前检查失败：{exc}")
+        return 9
     want = cfg.simulation_port if cfg.storage_simulation else 5666
     published = _published_container_port(runtime, cfg.container_name, cfg.http_port)
     if published is not None and published != want:
@@ -472,12 +719,52 @@ def cmd_restart(args) -> int:
             f" 所需的 {want} 不一致。请运行 `{PROG} start --replace` 重建容器。"
         )
         return 9
-    run([runtime, "restart", "-t", str(args.timeout), cfg.container_name], check=False)
+    mismatches = _mount_mismatches(runtime, cfg)
+    if mismatches:
+        eprint(
+            "错误：容器实际挂载与配置不一致，restart 不会应用新的挂载：\n  "
+            + "\n  ".join(mismatches)
+            + f"\n请运行 `{PROG} start --replace` 重建容器。"
+        )
+        return 9
+    wanted_seccomp = ensure_io_uring_profile(runtime, cfg.data_path) if cfg.io_uring else None
+    if _seccomp_mismatch(runtime, cfg.container_name, wanted_seccomp):
+        eprint(
+            "错误：容器当前的 seccomp profile 与 io_uring 配置不一致，restart 不会应用它。"
+            f"\n请运行 `{PROG} start --replace` 重建容器。"
+        )
+        return 9
+    proc = run([runtime, "restart", "-t", str(args.timeout), cfg.container_name],
+               check=False)
+    if proc.returncode != 0:
+        eprint(f"错误：容器重启失败：{(proc.stderr or proc.stdout or '').strip()}")
+        return 9
     print("已重启")
-    if cfg.storage_simulation and not _apply_storage_simulation(cfg, runtime):
-        return 9
-    if cfg.volume_semantics and not _apply_volume_semantics(cfg, runtime):
-        return 9
+    if cfg.storage_simulation:
+        if not _apply_storage_simulation(cfg, runtime):
+            return 9
+    else:
+        try:
+            info = uninstall_simulation(cfg.container_name, runtime=runtime)
+            print(f"存储模拟: 已停用 ({info.get('service')})")
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            eprint(f"警告：停用存储模拟服务失败：{exc}")
+    if cfg.volume_semantics:
+        if not _apply_volume_semantics(cfg, runtime):
+            return 9
+    else:
+        try:
+            info = uninstall_shim(cfg.container_name, runtime=runtime)
+            perm_info = uninstall_perm_shim(cfg.container_name, runtime=runtime)
+            services = ", ".join(
+                entry["service"] for entry in perm_info.get("services", [])
+            )
+            print(
+                f"卷语义兼容: 已停用 ({info.get('service')});"
+                f" 权限兼容: 已停用 ({services})"
+            )
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            eprint(f"警告：卸载卷语义兼容层失败：{exc}")
     return 0
 
 
@@ -487,6 +774,17 @@ def cmd_status(args) -> int:
     state = container_state(runtime, cfg.container_name)
     web = _web_status(cfg.http_port)
     semantics = {"enabled": cfg.volume_semantics}
+    try:
+        configured_volumes = cfg.bridge_volumes()
+        volumes_error = None
+    except ValueError as exc:
+        configured_volumes = []
+        volumes_error = str(exc)
+    volumes = {
+        "configured": configured_volumes,
+        "error": volumes_error,
+        "mismatches": _mount_mismatches(runtime, cfg) if state.get("exists") else [],
+    }
     simulation = {
         "enabled": cfg.storage_simulation,
         "container_http_port": cfg.simulation_port if cfg.storage_simulation else 5666,
@@ -498,18 +796,37 @@ def cmd_status(args) -> int:
             semantics["shim"] = shim_status(cfg.container_name, runtime=runtime)
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             semantics["error"] = str(exc)
+        try:
+            semantics["perm_shim"] = {
+                service: perm_shim_status(
+                    cfg.container_name, runtime=runtime, service=service
+                )
+                for service in PERM_SERVICES
+            }
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            semantics["perm_error"] = str(exc)
         if cfg.storage_simulation:
             try:
                 simulation["service"] = simulation_status(
                     cfg.container_name, runtime=runtime)
             except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
                 simulation["error"] = str(exc)
+    service_volumes = (simulation.get("service") or {}).get("volumes") or []
+    if cfg.storage_simulation:
+        def shape(items):
+            return sorted(
+                (item.get("mount"), item.get("uuid"), item.get("name"),
+                 bool(item.get("readOnly")))
+                for item in items if isinstance(item, dict)
+            )
+        simulation["volumes_consistent"] = shape(service_volumes) == shape(configured_volumes)
     if args.json:
         simulation["effective"] = (
             simulation["published_container_port"] == simulation["container_http_port"]
         )
         print(json.dumps(
             {"container": state, "web": web, "image": cfg.image,
+             "volumes": volumes,
              "storage_simulation": simulation, "volume_semantics": semantics},
             indent=2,
             ensure_ascii=False,
@@ -521,6 +838,19 @@ def cmd_status(args) -> int:
         print(f"PID: {state['pid']}")
     print(f"Web: http://127.0.0.1:{cfg.http_port}/  ({web})")
     print(f"HTTPS: https://127.0.0.1:{cfg.https_port}/")
+    if volumes.get("error"):
+        print(f"目录卷配置: 无效 ({volumes['error']})")
+    elif volumes["configured"]:
+        for item in volumes["configured"]:
+            mode = "ro" if item.get("readOnly") else "rw"
+            print(
+                f"目录卷: {item.get('mount')}  {item.get('name')}  {mode}  "
+                f"uuid={item.get('uuid')}"
+            )
+    else:
+        print("目录卷: 未配置")
+    for mismatch in volumes.get("mismatches") or []:
+        print(f"警告: 挂载不一致: {mismatch}")
     if cfg.storage_simulation:
         svc = simulation.get("service") or {}
         published = simulation.get("published_container_port")
@@ -537,6 +867,11 @@ def cmd_status(args) -> int:
                 "警告: HTTP 端口仍直连 nginx，模拟未生效。"
                 f"请运行 `{PROG} start --replace` 重建容器。"
             )
+        if state.get("status") == "running" and not simulation.get("volumes_consistent"):
+            print(
+                "警告: 桥接服务中的卷列表与配置不一致；"
+                f"请运行 `{PROG} restart` 重新部署桥接服务。"
+            )
     else:
         print("存储模拟: 未启用（存储页可能显示“已移除”，系统信息可能报网络异常）")
     if cfg.volume_semantics:
@@ -545,6 +880,11 @@ def cmd_status(args) -> int:
         print(f"卷语义兼容: 已启用  运行中加载: {'是' if active else '否'}")
     else:
         print("卷语义兼容: 未启用（回收站/原生 ACL 需显式开启）")
+    if cfg.io_uring:
+        actual = _container_seccomp(runtime, cfg.container_name) if state.get("exists") else None
+        print(f"io_uring: 已启用  容器 profile: {actual or '未设置（需 start --replace）'}")
+    else:
+        print("io_uring: 未启用（上传服务不可用）")
     return 0
 
 
@@ -614,13 +954,20 @@ def cmd_bridge(args) -> int:
         raise ValueError("--volume-mount 必须是容器内的 /volN（N 为正整数，例如 /vol1）")
     volume_id = int(match.group(1))
 
+    volumes = []
+    if args.volumes_file:
+        raw = Path(args.volumes_file).expanduser().read_text(encoding="utf-8")
+        volumes = json.loads(raw)
+        if not isinstance(volumes, list):
+            raise ValueError("--volumes-file must contain a JSON list")
     state = BridgeState(
-        virtual_volume=args.virtual_volume,
+        virtual_volume=args.virtual_volume and (bool(volumes) if args.volumes_file else True),
+        volumes=volumes,
         volume_name=args.volume_name,
         volume_id=volume_id,
         volume_mount=mount,
         volume_size=args.volume_size,
-        volume_read_only=True,
+        volume_read_only=args.volume_read_only,
         interface_name=args.interface_name,
         interface_address=args.interface_address,
         interface_mac=args.interface_mac,
@@ -674,7 +1021,7 @@ def cmd_doctor(args) -> int:
     cgroup_v2 = os.path.exists("/sys/fs/cgroup/cgroup.controllers")
     add("cgroup v2", cgroup_v2, "unified hierarchy" if cgroup_v2 else "cgroup v1 or not mounted")
     selinux = _selinux_mode()
-    add("selinux", True, selinux)
+    add("selinux", selinux in ("Enforcing", "not available"), selinux)
     add("image", image_exists(runtime, cfg.image), cfg.image)
     state = container_state(runtime, cfg.container_name)
     running = state.get("running", False)
@@ -683,6 +1030,34 @@ def cmd_doctor(args) -> int:
     add("data dir", os.access(cfg.data_path, os.W_OK), str(cfg.data_path))
     port_free = _port_free(cfg.http_port) or running
     add("port", port_free, f"{cfg.http_port} {'free' if _port_free(cfg.http_port) else 'in use'}")
+
+    try:
+        volumes = cfg.volume_mounts()
+    except ValueError as exc:
+        add("volume config", False, str(exc))
+        volumes = []
+    for volume in volumes:
+        path = Path(volume.host_path)
+        readable = path.is_dir() and os.access(path, os.R_OK | os.X_OK)
+        writable = (not volume.read_only) and os.access(path, os.W_OK)
+        ok = readable and (writable or volume.read_only)
+        mode = "ro" if volume.read_only else "rw"
+        add(
+            f"volume {volume.mount}",
+            ok,
+            f"{path} ({mode}, relabel={volume.relabel})",
+        )
+    if running:
+        mismatches = _mount_mismatches(runtime, cfg)
+        add("container mounts", not mismatches,
+            "consistent" if not mismatches else "; ".join(mismatches))
+        if cfg.storage_simulation:
+            try:
+                svc = simulation_status(cfg.container_name, runtime=runtime)
+                add("storage bridge", svc.get("active", False),
+                    f"{svc.get('service')} volumes={len(svc.get('volumes') or [])}")
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                add("storage bridge", False, str(exc))
 
     if runtime == "podman" and is_rootless(runtime):
         subuid = _subid_ok("/etc/subuid")
@@ -693,6 +1068,18 @@ def cmd_doctor(args) -> int:
     if cfg.fuse_remote_mount:
         fuse_ok = os.path.exists("/dev/fuse") and os.access("/dev/fuse", os.R_OK | os.W_OK)
         add("fuse remote mount", fuse_ok, "/dev/fuse (opt-in; grants CAP_SYS_ADMIN)")
+
+    if cfg.io_uring:
+        add("io_uring seccomp", ensure_io_uring_profile(runtime, cfg.data_path) is not None,
+            "derived from the runtime default profile; SELinux stays enforcing")
+    if running:
+        upload = probe_upload_service(runtime, cfg.container_name)
+        detail = (f"trim_upload: {upload.get('active')}"
+                  f" socket={'yes' if upload.get('socket') else 'no'}")
+        if upload.get("io_uring_error"):
+            detail += ("; 日志仍报告 io_uring 错误，若 SELinux 为 Enforcing 请安装 "
+                       "selinux/fnos_io_uring.te（见 docs/io-uring.md）")
+        add("upload service", upload.get("active") is True, detail)
 
     trimafs = _module_present("trimafs2")
     add("trimafs (expected absent)", not trimafs,
@@ -708,44 +1095,77 @@ def cmd_doctor(args) -> int:
 
 
 def cmd_compat_build(args) -> int:
-    output = Path(args.output)
+    kind = getattr(args, "kind", "volume")
+    default_name = "perm_access.so" if kind == "perm" else "volume_semantics.so"
+    output = Path(args.output or default_name)
+    if kind == "perm":
+        path = build_perm_shim(output, cc=args.cc)
+        print(f"已构建权限兼容 shim: {path}")
+        return 0
     path = build_shim(output, cc=args.cc)
     print(f"已构建兼容 shim: {path}")
     return 0
 
 
 def cmd_compat_install(args) -> int:
+    kind = getattr(args, "kind", "volume")
     if not args.no_restart:
         eprint(
             f"提示：安装将为 {args.service} 注入 LD_PRELOAD 并重启该服务，"
             "进行中的 Web/WebSocket 会话会短暂中断（容器本身不重启）。"
         )
-    info = install_shim(
-        args.container,
-        runtime=args.runtime,
-        service=args.service,
-        shim=Path(args.shim) if args.shim else None,
-        restart=not args.no_restart,
-        cc=args.cc,
-    )
+    if kind == "perm":
+        info = install_perm_shim(
+            args.container,
+            runtime=args.runtime,
+            service=args.service,
+            shim=Path(args.shim) if args.shim else None,
+            restart=not args.no_restart,
+            cc=args.cc,
+        )
+    else:
+        info = install_shim(
+            args.container,
+            runtime=args.runtime,
+            service=args.service,
+            shim=Path(args.shim) if args.shim else None,
+            restart=not args.no_restart,
+            cc=args.cc,
+        )
     print(json.dumps(info, indent=2, ensure_ascii=False))
     return 0
 
 
 def cmd_compat_uninstall(args) -> int:
-    info = uninstall_shim(
-        args.container,
-        runtime=args.runtime,
-        service=args.service,
-        restart=not args.no_restart,
-        remove_shim=args.remove_shim,
-    )
+    kind = getattr(args, "kind", "volume")
+    if kind == "perm":
+        info = uninstall_perm_shim(
+            args.container,
+            runtime=args.runtime,
+            services=(args.service,),
+            restart=not args.no_restart,
+            remove_shim=args.remove_shim,
+        )
+    else:
+        info = uninstall_shim(
+            args.container,
+            runtime=args.runtime,
+            service=args.service,
+            restart=not args.no_restart,
+            remove_shim=args.remove_shim,
+        )
     print(json.dumps(info, indent=2, ensure_ascii=False))
     return 0
 
 
 def cmd_compat_status(args) -> int:
-    info = shim_status(args.container, runtime=args.runtime, service=args.service)
+    kind = getattr(args, "kind", "volume")
+    if kind == "perm":
+        info = perm_shim_status(
+            args.container, runtime=args.runtime, service=args.service
+        )
+    else:
+        info = shim_status(args.container, runtime=args.runtime, service=args.service)
     if args.json:
         print(json.dumps(info, indent=2, ensure_ascii=False))
         return 0
@@ -873,7 +1293,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--volume-name", default="vol1")
     p.add_argument("--volume-mount", default="/vol1")
-    p.add_argument("--volume-size", type=int, default=8 * 1024**3)
+    p.add_argument(
+        "--volumes-file",
+        help="JSON list of real /volN directory volumes (same format as the managed service)",
+    )
+    p.add_argument(
+        "--volume-size", type=int, default=0,
+        help="legacy metadata size hint; 0 measures the mount with statvfs",
+    )
+    p.add_argument("--volume-read-only", action=argparse.BooleanOptionalAction,
+                   default=False)
     p.add_argument("--interface-name", default="eth0")
     p.add_argument("--interface-address", default="192.0.2.10")
     p.add_argument("--interface-mac", default="02:00:00:00:00:01")
@@ -886,8 +1315,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     compat = p.add_subparsers(dest="compat_command", required=True)
 
-    q = compat.add_parser("build", help="构建 volume_semantics.so")
-    q.add_argument("--output", default="volume_semantics.so")
+    q = compat.add_parser("build", help="构建兼容 shim")
+    q.add_argument("--kind", choices=["volume", "perm"], default="volume",
+                   help="shim 类型：volume（回收站/ACL）或 perm（权限判定）")
+    q.add_argument("--output", help="输出路径（默认 volume_semantics.so 或 perm_access.so）")
     q.add_argument("--cc", help="指定 C 编译器（默认 cc/gcc/clang）")
     q.set_defaults(func=cmd_compat_build)
 
@@ -895,6 +1326,7 @@ def build_parser() -> argparse.ArgumentParser:
         "install",
         help="把 shim 安装到已运行的容器并为单个 systemd 服务启用",
     )
+    q.add_argument("--kind", choices=["volume", "perm"], default="volume")
     q.add_argument("--container", required=True)
     q.add_argument("--runtime", choices=["podman", "docker"])
     q.add_argument("--service", default="trim_main.service")
@@ -904,6 +1336,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.set_defaults(func=cmd_compat_install)
 
     q = compat.add_parser("uninstall", help="移除 drop-in（可选删除 .so）")
+    q.add_argument("--kind", choices=["volume", "perm"], default="volume")
     q.add_argument("--container", required=True)
     q.add_argument("--runtime", choices=["podman", "docker"])
     q.add_argument("--service", default="trim_main.service")
@@ -912,6 +1345,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.set_defaults(func=cmd_compat_uninstall)
 
     q = compat.add_parser("status", help="查看 shim 安装与加载状态")
+    q.add_argument("--kind", choices=["volume", "perm"], default="volume")
     q.add_argument("--container", required=True)
     q.add_argument("--runtime", choices=["podman", "docker"])
     q.add_argument("--service", default="trim_main.service")

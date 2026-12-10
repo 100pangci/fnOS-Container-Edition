@@ -41,6 +41,7 @@
 | CLI `start` 数据卷 seed 与 `restart` | 已验证 |
 | 文件管理器完整存储卷 | 未完成（WebDAV 远程挂载已验证；受限 rootful 容器只读 loop 访问已验证，fnOS 原生存储未验证） |
 | 回收站 / 原生 ACL（bind 目录卷） | 已验证（opt-in `volume_semantics`；trash/restore/clear 与内核级 ACL 强制实测） |
+| 文件管理器上传（bind 目录卷） | 协议级已验证（opt-in `volume_semantics`；`file.checkUpload`、8 MiB/Unicode/子目录/覆盖上传、宿主 SHA-256 一致；headless UI 拖拽未验证） |
 | 虚拟本地卷元数据（阶段 A） | 实验能力已验证（模拟默认启用，`start` 自动部署容器内服务；桌面与存储页不再显示“已移除”，系统设置正常加载；只读 `/vol1`，文件管理未打通） |
 | 远程挂载（WebDAV 客户端） | 已验证（opt-in FUSE；挂载、读取、写入成功） |
 | SMB / NFS / WebDAV 共享导出 | SMB 部分验证（可列出共享；读写受 `trim_perms` 限制）；WebDAV 服务未监听；NFS 已禁用 |
@@ -229,9 +230,13 @@ PYTHONPATH=src python3 -m fnos_client \
 - `media_mounts` 用于把宿主目录 bind mount 到容器路径，例如
   `"/srv/media:/vol01"`。当前阶段这只是一个显式挂载点，fnOS 的卷注册流程尚未完成。
 - `volume_semantics` 默认为 false。设为 true 时，`start`/`restart` 会向容器内的
-  `trim_main.service` 注入 `volume_semantics.so`（一次服务重启），在普通 Linux
-  内核上恢复回收站 magic 与 POSIX ACL mask 修复；不涉及宿主挂载、块设备或
-  SELinux。细节、验证与限制见 [docs/volume-semantics.md](docs/volume-semantics.md)。
+  `trim_main.service` 注入 `volume_semantics.so`，并向该服务及
+  `trim_upload.service` 注入 `perm_access.so`（相应服务短暂重启），在普通 Linux
+  内核上恢复回收站 magic、POSIX ACL mask 修复与 trimfs magic `faccessat`
+  权限判定；不涉及宿主挂载、块设备或 SELinux。权限 shim 做真实 POSIX/ACL
+  判定，不会无条件放行。细节、验证与限制见
+  [docs/volume-semantics.md](docs/volume-semantics.md) 与
+  [docs/perm-access.md](docs/perm-access.md)。
 - `selinux_relabel` 为 true 时，数据卷会追加 `:Z` 标签。若宿主目录需要与宿主其他
   服务共享，请改用 `:z` 或自行管理标签，并评估安全影响。
 - `ulimit_core_zero` 阻止容器内崩溃服务生成 core（避免宿主 `systemd-coredump`
@@ -313,6 +318,7 @@ src/fnos_container/
   config.py                     # 本地配置
   simulation.py                 # 容器内存储模拟服务的安装/状态/卸载
   volume_compat.py              # 卷语义 shim 构建、注入与状态
+  perm_compat.py                # 权限 shim 构建、注入与状态
   cli.py                        # 命令行入口
 src/fnos_bridge/
   protocol.py                   # HTTP/WebSocket 帧与 RPC 解析
@@ -327,6 +333,8 @@ src/fnos_client/
   cli.py                        # probe / login / rpc 命令
 src/compat/
   storage_compat.c              # 实验性卷判定探针（默认不构建、不启用）
+  volume_semantics.c            # 回收站/ACL shim
+  perm_access.c                 # trimfs magic faccessat 权限 shim
 docs/
   architecture.md               # 架构与静态分析
   dependency-analysis.md        # 依赖与兼容性分析
@@ -334,6 +342,7 @@ docs/
   remote-mount.md               # FUSE 远程挂载配置与风险
   virtual-volume.md             # 虚拟卷实验层的安全边界与设计
   volume-semantics.md           # 回收站/ACL shim 的启用、验证与限制
+  perm-access.md                # magic faccessat 权限 shim 的启用、验证与限制
   testing.md                    # 标准化真实登录/RPC 测试工具
   app-center.md                 # 应用中心 REST 流程、字段与安全边界
 tests/                          # 单元测试与可选的真实登录测试

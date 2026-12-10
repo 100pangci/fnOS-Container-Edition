@@ -4,9 +4,11 @@ import struct
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from fnos_bridge import providers as providers_module  # noqa: E402
 from fnos_bridge.protocol import (  # noqa: E402
     HttpHead,
     MessageAssembler,
@@ -108,13 +110,46 @@ class ProxyHelperTests(unittest.TestCase):
             "null", "0.0.0.0", 5668, "nas.local:5666"))
 
 
+READY_STATS = {
+    "ready": True,
+    "error": "",
+    "total": 8 * 1024**3,
+    "free": 6 * 1024**3,
+    "used": 2 * 1024**3,
+    "read_only": False,
+    "fstype": "xfs",
+    "disk_type": "ssd",
+    "fsid": 12345,
+    "major_minor": "8:1",
+}
+
+MISSING_STATS = {
+    "ready": False,
+    "error": "No such file or directory",
+    "total": 0,
+    "free": 0,
+    "used": 0,
+    "read_only": False,
+    "fstype": "",
+    "disk_type": "unknown",
+    "fsid": None,
+    "major_minor": None,
+}
+
+
 class ProviderTests(unittest.TestCase):
     def setUp(self):
+        self.stats = dict(READY_STATS)
+        self.stats_patch = mock.patch(
+            "fnos_bridge.providers.volume_stats",
+            side_effect=lambda mount: dict(self.stats),
+        )
+        self.stats_patch.start()
+        self.addCleanup(self.stats_patch.stop)
         self.state = BridgeState(
             virtual_volume=True,
             volume_name="vol1",
             volume_mount="/vol1",
-            volume_size=8 * 1024**3,
         )
 
     def test_network_list_has_required_shape(self):
@@ -137,6 +172,8 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(volume["storId"], 1)
         self.assertEqual(volume["mountpoint"], "/vol1")
         self.assertEqual(volume["mountPoint"], "/vol1")
+        self.assertEqual(volume["tagStatus"], "mounted")
+        self.assertEqual(volume["fssize"], 8 * 1024**3)
         self.assertIn("inSyncDisks", volume)
         self.assertIn("spareDisks", volume)
 
@@ -185,7 +222,30 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(patched["result"], "succ")
         self.assertEqual(patched["storTotal"], 1)
         self.assertEqual(patched["fssizeStor"], 8 * 1024**3)
-        self.assertEqual(patched["sysDiskType"], "SSD")
+        self.assertEqual(patched["frsizeStor"], 6 * 1024**3)
+        self.assertEqual(patched["SSD"], 1)
+        self.assertEqual(patched["HDD"], 0)
+        # The UI uses this as an i18n key (deviceInformation.ssd/.hdd); an
+        # empty value would render the raw "tips.unknown" literal.
+        self.assertEqual(patched["sysDiskType"], "ssd")
+        self.assertEqual(patched["data"]["sysDiskType"], "ssd")
+
+    def test_calc_space_disk_type_ignores_missing_volumes(self):
+        state = BridgeState(virtual_volume=True, volumes=[
+            {"name": "vol1", "mount": "/vol1", "id": 1,
+             "uuid": "11111111-1111-1111-1111-111111111111"},
+            {"name": "vol2", "mount": "/vol2", "id": 2,
+             "uuid": "22222222-2222-2222-2222-222222222222"},
+        ])
+        stats = {"/vol1": dict(MISSING_STATS),
+                 "/vol2": dict(READY_STATS, disk_type="hdd")}
+        self.stats_patch.stop()
+        with mock.patch("fnos_bridge.providers.volume_stats",
+                        side_effect=lambda mount: dict(stats[mount])):
+            patched = StorageProvider().transform(
+                "stor.calcSpace", {"reqid": "3b"}, {"result": "succ"}, state)
+        # The first volume is not ready; the type comes from the ready one.
+        self.assertEqual(patched["sysDiskType"], "hdd")
 
     def test_hardware_info_is_completed(self):
         response = {
@@ -212,6 +272,46 @@ class ProviderTests(unittest.TestCase):
             "stor.calcSpace", {"reqid": "6"}, {"result": "succ"}, self.state
         )
         self.assertEqual(transformed["storTotal"], 1)
+
+    def test_missing_mount_is_reported_not_ready(self):
+        self.stats = dict(MISSING_STATS)
+        replies = StorageProvider().immediate(
+            "stor.general", {"reqid": "6a", "req": "stor.general"}, self.state
+        )
+        entry = replies[0]["array"][0]
+        self.assertEqual(entry["removed"], 1)
+        self.assertEqual(entry["tagStatus"], "notReady")
+        transformed = StorageProvider().transform(
+            "stor.getUserStorage", {"reqid": "6b"},
+            {"result": "succ", "stor": []}, self.state,
+        )
+        self.assertEqual(transformed["stor"][0]["state"], "notReady")
+        self.assertEqual(transformed["stor"][0]["total"], 0)
+
+    def test_capacity_is_not_double_counted_for_shared_filesystem(self):
+        state = BridgeState(
+            virtual_volume=True,
+            volumes=[
+                {"name": "vol1", "mount": "/vol1", "id": 1,
+                 "uuid": "11111111-1111-1111-1111-111111111111"},
+                {"name": "vol2", "mount": "/vol2", "id": 2,
+                 "uuid": "22222222-2222-2222-2222-222222222222"},
+            ],
+        )
+        patched = StorageProvider().transform(
+            "stor.calcSpace", {"reqid": "6c"},
+            {"result": "succ", "data": {}}, state,
+        )
+        self.assertEqual(patched["storTotal"], 2)
+        self.assertEqual(patched["fssizeStor"], 8 * 1024**3)
+        self.assertEqual(patched["frsizeStor"], 6 * 1024**3)
+
+    def test_immediate_replies_require_authorization(self):
+        registry = ProviderRegistry(default_providers(self.state))
+        self.assertIsNone(registry.immediate(
+            "stor.listStor", {"reqid": "6d"}, self.state, authorized=False))
+        self.assertIsNotNone(registry.immediate(
+            "stor.listStor", {"reqid": "6e"}, self.state, authorized=True))
 
     def test_storage_provider_inactive_without_flag(self):
         state = BridgeState(virtual_volume=False)

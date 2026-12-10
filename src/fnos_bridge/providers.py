@@ -2,17 +2,29 @@
 """Extensible simulation providers for the fnOS compatibility bridge.
 
 A provider is a small, independent policy module.  It can either answer a
-JSON-RPC method immediately (read-only methods only) or rewrite the real
-response from fnOS.  New areas of system simulation can be added by writing a
-provider and registering it, without touching the proxy or protocol code.
+JSON-RPC method with synthetic data (read-only methods only) or rewrite the
+real response from fnOS.  New areas of system simulation can be added by
+writing a provider and registering it, without touching the proxy or protocol
+code.
+
+Storage metadata is derived from the real bind-mounted directory: capacity
+comes from ``statvfs``, the filesystem type and read-only flag from
+``/proc/self/mountinfo``, and the disk type from sysfs when available.  The
+bridge never invents a fixed 8 GiB volume and never reports a missing mount as
+healthy.
 """
 
 from __future__ import annotations
 
+import os
+import re
 import shutil
 import uuid as uuidlib
-from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional
+from dataclasses import dataclass, field
+from typing import Dict, Iterable, List, Optional, Tuple
+
+
+VOLUME_MOUNT_RE = re.compile(r"^/vol([1-9][0-9]*)$")
 
 
 def _ok(request: Dict, method: str, **fields) -> Dict:
@@ -30,6 +42,153 @@ def _data_response(request: Dict, method: str, data: Dict, **fields) -> Dict:
     return _ok(request, method, data=data, **fields)
 
 
+def _unescape_mountinfo(value: str) -> str:
+    """Decode the octal escapes used by /proc/self/mountinfo."""
+
+    def repl(match: re.Match) -> str:
+        return chr(int(match.group(1), 8))
+
+    return re.sub(r"\\([0-7]{3})", repl, value)
+
+
+def mount_metadata(mount: str) -> Dict[str, object]:
+    """Return mount options, filesystem type and device for ``mount``.
+
+    Bind mounts of a directory appear in mountinfo with their own mount point
+    and the underlying filesystem's major:minor.  That is enough to derive
+    read-only state, filesystem type and (when sysfs is readable) rotational
+    media without opening a block device.
+    """
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                fields = line.rstrip("\n").split(" ")
+                if len(fields) < 10:
+                    continue
+                if _unescape_mountinfo(fields[4]) != mount:
+                    continue
+                try:
+                    separator = fields.index("-", 6)
+                except ValueError:
+                    continue
+                if separator + 3 >= len(fields):
+                    continue
+                return {
+                    "major_minor": fields[2],
+                    "options": fields[5].split(","),
+                    "fstype": fields[separator + 1],
+                    "source": _unescape_mountinfo(fields[separator + 2]),
+                    "super_options": fields[separator + 3].split(","),
+                }
+    except OSError:
+        pass
+    return {}
+
+
+def _disk_type(mount: str, metadata: Dict[str, object]) -> str:
+    major_minor = metadata.get("major_minor")
+    if isinstance(major_minor, str) and ":" in major_minor:
+        candidates = (
+            f"/sys/dev/block/{major_minor}/queue/rotational",
+            # Partitions expose queue/ through their parent device.
+            f"/sys/dev/block/{major_minor}/../queue/rotational",
+        )
+        for rotational in candidates:
+            try:
+                with open(rotational, encoding="ascii") as fh:
+                    return "hdd" if fh.read().strip() == "1" else "ssd"
+            except OSError:
+                continue
+    fstype = metadata.get("fstype")
+    if fstype in ("overlay", "tmpfs", "ramfs"):
+        return "unknown"
+    return "unknown"
+
+
+def volume_stats(mount: str) -> Dict[str, object]:
+    """Collect real capacity and mount state for one directory volume."""
+    metadata = mount_metadata(mount)
+    try:
+        stats = os.statvfs(mount)
+    except OSError as exc:
+        return {
+            "ready": False,
+            "error": exc.strerror or "mount unavailable",
+            "total": 0,
+            "free": 0,
+            "used": 0,
+            "read_only": "ro" in (metadata.get("options") or []),
+            "fstype": str(metadata.get("fstype") or ""),
+            "disk_type": _disk_type(mount, metadata),
+            "fsid": None,
+            "major_minor": metadata.get("major_minor"),
+        }
+    frsize = stats.f_frsize or stats.f_bsize or 1
+    total = int(frsize * stats.f_blocks)
+    free = int(frsize * stats.f_bavail)
+    used = int(frsize * (stats.f_blocks - stats.f_bfree))
+    free = max(0, min(free, total))
+    used = max(0, min(used, total))
+    return {
+        "ready": True,
+        "error": "",
+        "total": total,
+        "free": free,
+        "used": used,
+        "read_only": "ro" in (metadata.get("options") or []),
+        "fstype": str(metadata.get("fstype") or ""),
+        "disk_type": _disk_type(mount, metadata),
+        "fsid": getattr(stats, "f_fsid", None),
+        "major_minor": metadata.get("major_minor"),
+    }
+
+
+@dataclass(frozen=True)
+class VolumeView:
+    name: str
+    mount: str
+    volume_id: int
+    uuid: str
+    read_only: bool = False
+    disk_type: str = "auto"
+
+    @classmethod
+    def from_dict(cls, value) -> "VolumeView":
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, dict):
+            raise ValueError(f"invalid volume entry: {value!r}")
+        mount = value.get("mount")
+        match = VOLUME_MOUNT_RE.fullmatch(mount or "")
+        if match is None:
+            raise ValueError(f"invalid volume mount: {mount!r}")
+        volume_id = value.get("id", int(match.group(1)))
+        if not isinstance(volume_id, int) or volume_id != int(match.group(1)):
+            raise ValueError(f"volume id does not match mount {mount!r}: {volume_id!r}")
+        name = value.get("name") or f"vol{volume_id}"
+        uuid_value = value.get("uuid") or str(
+            uuidlib.uuid5(uuidlib.NAMESPACE_URL, f"fnos-container:volume:{mount}")
+        )
+        try:
+            uuid_value = str(uuidlib.UUID(str(uuid_value)))
+        except (ValueError, AttributeError) as exc:
+            raise ValueError(f"invalid volume uuid: {uuid_value!r}") from exc
+        read_only = value.get("readOnly", False)
+        if not isinstance(read_only, bool):
+            raise ValueError("volume readOnly must be true or false")
+        disk_type = value.get("diskType", "auto")
+        if disk_type not in ("auto", "ssd", "hdd"):
+            raise ValueError(f"invalid volume diskType: {disk_type!r}")
+        return cls(
+            name=str(name),
+            mount=mount,
+            volume_id=volume_id,
+            uuid=uuid_value,
+            read_only=read_only,
+            disk_type=disk_type,
+        )
+
+
 @dataclass
 class BridgeState:
     """Mutable configuration shared by providers."""
@@ -41,8 +200,11 @@ class BridgeState:
     volume_name: str = "vol1"
     volume_id: int = 1
     volume_mount: str = "/vol1"
-    volume_size: int = 8 * 1024 * 1024 * 1024
-    volume_read_only: bool = True
+    # Legacy fallback size, only used by sysinfo when the container root
+    # filesystem cannot be measured.  Storage capacity never uses it.
+    volume_size: int = 0
+    volume_read_only: bool = False
+    volumes: list = field(default_factory=list)
     interface_name: str = "eth0"
     interface_address: str = "192.0.2.10"
     interface_mac: str = "02:00:00:00:00:01"
@@ -51,11 +213,29 @@ class BridgeState:
         # Stable across restarts, but tied to this bridge configuration.
         return str(uuidlib.uuid5(uuidlib.NAMESPACE_URL, f"fnos-bridge:{self.volume_name}"))
 
+    def volume_specs(self) -> List[VolumeView]:
+        if self.volumes:
+            return [VolumeView.from_dict(item) for item in self.volumes]
+        if not self.virtual_volume:
+            return []
+        return [
+            VolumeView(
+                name=self.volume_name,
+                mount=self.volume_mount,
+                volume_id=self.volume_id,
+                uuid=self.volume_uuid(),
+                read_only=self.volume_read_only,
+            )
+        ]
+
 
 class Provider:
     """Base class.  ``immediate`` and ``transform`` are both optional."""
 
     name = "provider"
+    # Synthetic replies bypass the upstream authentication check, so they are
+    # only served for connections that have already authenticated successfully.
+    requires_auth = True
 
     def methods(self) -> Iterable[str]:
         return ()
@@ -124,6 +304,22 @@ class NetworkProvider(Provider):
             return [_data_response(request, method, {"ifs": iface})]
         return None
 
+    def transform(self, method, request, response, state):
+        # If the real backend answered successfully but omitted the shape the
+        # settings page needs, complete it instead of replacing the response.
+        if response.get("result") != "succ":
+            return response
+        if method == "appcgi.network.net.list":
+            data = dict(response.get("data") or {})
+            net = dict(data.get("net") or {})
+            if not net.get("ifs"):
+                net["ifs"] = [self._interface(state)]
+            data["net"] = net
+            patched = dict(response)
+            patched["data"] = data
+            return patched
+        return response
+
 
 class SysinfoProvider(Provider):
     name = "sysinfo"
@@ -191,13 +387,13 @@ class SysinfoProvider(Provider):
                 usage = shutil.disk_usage("/")
                 sysdisk["size"] = int(usage.total)
             except OSError:
-                sysdisk["size"] = state.volume_size
+                sysdisk["size"] = 0
         if sysdisk.get("model") in (None, "", "Unknown"):
-            sysdisk["model"] = "fnOS Bridge Virtual Disk"
+            sysdisk["model"] = "fnOS Container System Disk"
         if sysdisk.get("protocol") in (None, "", "Unknown"):
             sysdisk["protocol"] = "VirtIO"
         if sysdisk.get("serialNumber") in (None, "", "Unknown"):
-            sysdisk["serialNumber"] = "BRIDGE0000000001"
+            sysdisk["serialNumber"] = "CONTAINER0000001"
         data["sysdisk"] = sysdisk
 
         patched = dict(response)
@@ -205,13 +401,26 @@ class SysinfoProvider(Provider):
         return patched
 
 
-class StorageProvider(Provider):
-    """Read-only virtual local volume metadata.
+def _entry_disk_type(view: VolumeView, stats: Dict[str, object]) -> str:
+    detected = stats.get("disk_type")
+    if isinstance(detected, str) and detected in ("ssd", "hdd"):
+        return detected
+    if view.disk_type in ("ssd", "hdd"):
+        return view.disk_type
+    return "unknown"
 
-    This provider does not create or mount a block device.  It only presents a
-    consistent metadata view of a directory that must already exist inside the
-    container (by default ``/vol1``).  Files in that directory are not served
-    by this process; the file-manager backend is still unimplemented.
+
+def _entry_read_only(view: VolumeView, stats: Dict[str, object]) -> bool:
+    return bool(view.read_only or stats.get("read_only"))
+
+
+class StorageProvider(Provider):
+    """Read-only local volume metadata backed by real directories.
+
+    Each volume must already be mounted inside the container at its ``/volN``
+    path.  Capacity and mount state are measured with ``statvfs`` and
+    ``/proc/self/mountinfo`` on every request; a missing mount is reported as
+    ``notReady``/``removed`` and never as a healthy volume.
     """
 
     name = "storage"
@@ -237,39 +446,57 @@ class StorageProvider(Provider):
         )
 
     def active(self, state: BridgeState) -> bool:
-        return state.virtual_volume
+        if not state.virtual_volume:
+            return False
+        try:
+            return bool(state.volume_specs())
+        except ValueError:
+            return False
 
-    def _volume(self, state: BridgeState) -> Dict:
-        size = int(max(0, state.volume_size))
+    def _entries(self, state: BridgeState):
+        entries = []
+        for view in state.volume_specs():
+            stats = volume_stats(view.mount)
+            entries.append((view, stats))
+        return entries
+
+    def _volume(self, view: VolumeView, stats: Dict[str, object]) -> Dict:
+        ready = bool(stats.get("ready"))
+        read_only = _entry_read_only(view, stats)
+        total = int(stats.get("total") or 0) if ready else 0
+        free = int(stats.get("free") or 0) if ready else 0
+        used = int(stats.get("used") or 0) if ready else 0
         return {
-            "id": state.volume_id,
-            "storId": state.volume_id,
-            "name": state.volume_name,
-            "uuid": state.volume_uuid(),
-            "mountPoint": state.volume_mount,
-            "mountpoint": state.volume_mount,
+            "id": view.volume_id,
+            "storId": view.volume_id,
+            "name": view.name,
+            "uuid": view.uuid,
+            "mountPoint": view.mount,
+            "mountpoint": view.mount,
             "level": "basic",
-            "diskType": "ssd",
-            "tagStatus": "mounted",
-            "state": "mounted",
-            "readOnly": 1 if state.volume_read_only else 0,
-            "fssize": size,
-            "frsize": size,
-            "total": size,
-            "free": size,
-            "used": 0,
+            "diskType": _entry_disk_type(view, stats),
+            "tagStatus": "mounted" if ready else "notReady",
+            "state": "mounted" if ready else "notReady",
+            "readOnly": 1 if read_only else 0,
+            "fssize": total,
+            "frsize": free,
+            "total": total,
+            "free": free,
+            "used": used,
+            "removed": 0 if ready else 1,
             "inSyncDisks": [],
             "spareDisks": [],
             "disks": [],
             "notTrimACLv2": 0,
         }
 
-    def _state_entry(self, state: BridgeState) -> Dict:
-        volume = self._volume(state)
+    def _state_entry(self, view: VolumeView, stats: Dict[str, object]) -> Dict:
+        volume = self._volume(view, stats)
         return {
             "name": volume["name"],
             "uuid": volume["uuid"],
             "storId": volume["storId"],
+            "state": volume["state"],
             "degraded": 0,
             "syncAction": 0,
             "syncCompleted": "",
@@ -287,9 +514,9 @@ class StorageProvider(Provider):
             "notTrimACLv2": 0,
         }
 
-    def _user_storage(self, state: BridgeState) -> Dict:
-        volume = self._volume(state)
-        return {
+    def _user_storage(self, view: VolumeView, stats: Dict[str, object]) -> Dict:
+        volume = self._volume(view, stats)
+        entry = {
             "id": volume["id"],
             "name": volume["name"],
             "uuid": volume["uuid"],
@@ -302,26 +529,26 @@ class StorageProvider(Provider):
             "trashbin": 0,
             "quota": 0,
         }
+        if not stats.get("ready"):
+            # The frontend treats an entry without `state` as valid, so a
+            # missing mount must carry an explicit failure state.
+            entry["state"] = "notReady"
+        return entry
 
-    def _general_entry(self, state: BridgeState) -> Dict:
-        """Entry for ``stor.general`` (desktop/status-bar storage list).
-
-        The real backend reports the bind-mounted directory as
-        ``{"removed": 1}``.  The frontend derives "normal" from
-        ``mountpoint === /volN`` and a falsy ``removed`` flag.
-        """
-        volume = self._volume(state)
+    def _general_entry(self, view: VolumeView, stats: Dict[str, object]) -> Dict:
+        """Entry for ``stor.general`` (desktop/status-bar storage list)."""
+        volume = self._volume(view, stats)
         return {
             "storId": volume["storId"],
             "uuid": volume["uuid"],
             "name": volume["name"],
-            "comment": "container-dir",
+            "comment": volume["name"],
             "mountpoint": volume["mountpoint"],
             "mountPoint": volume["mountPoint"],
             "level": volume["level"],
             "diskType": volume["diskType"],
             "tagStatus": volume["tagStatus"],
-            "removed": 0,
+            "removed": volume["removed"],
             "readOnly": volume["readOnly"],
             "fssize": volume["fssize"],
             "frsize": volume["frsize"],
@@ -335,63 +562,150 @@ class StorageProvider(Provider):
             "md": [],
         }
 
+    def _space(self, entries) -> Dict[str, int]:
+        """Aggregate capacity without double-counting one filesystem.
+
+        Multiple directory volumes may live on the same host filesystem.  Their
+        capacity is shared, so summing each volume would claim more physical
+        space than exists.  Group by filesystem id / device and count each
+        filesystem once.
+        """
+        seen = set()
+        total = 0
+        free = 0
+        hdd = ssd = usb = 0
+        volume_count = 0
+        for view, stats in entries:
+            if not stats.get("ready"):
+                continue
+            volume_count += 1
+            key = (
+                stats.get("fsid") or 0,
+                stats.get("major_minor") or "",
+                stats.get("total") or 0,
+            )
+            if key not in seen:
+                seen.add(key)
+                total += int(stats.get("total") or 0)
+                free += int(stats.get("free") or 0)
+            disk_type = _entry_disk_type(view, stats)
+            if disk_type == "hdd":
+                hdd += 1
+            elif disk_type == "ssd":
+                ssd += 1
+            elif disk_type == "usb":
+                usb += 1
+        return {
+            "storTotal": volume_count,
+            "fssizeStor": total,
+            "frsizeStor": free,
+            "HDD": hdd,
+            "SSD": ssd,
+            "USB": usb,
+        }
+
     def immediate(self, method, request, state):
         if not self.active(state):
             return None
-        volume = self._volume(state)
+        entries = self._entries(state)
+        volumes = [self._volume(view, stats) for view, stats in entries]
         if method == "stor.listStor":
             # fnOS consumes this API as an observable and expects two
             # notifications: an initial list, then an updated list.
             return [
-                {"reqid": request.get("reqid", ""), "array": [volume]},
-                _ok(request, method, array=[volume]),
+                {"reqid": request.get("reqid", ""), "array": volumes},
+                _ok(request, method, array=volumes),
             ]
         if method == "stor.state":
-            return [_ok(request, method, state=[self._state_entry(state)])]
+            return [_ok(request, method, state=[
+                self._state_entry(view, stats) for view, stats in entries
+            ])]
         if method == "stor.state2":
-            return [_ok(request, method, state=[self._state_entry(state)])]
+            return [_ok(request, method, state=[
+                self._state_entry(view, stats) for view, stats in entries
+            ])]
         if method == "stor.general":
-            return [_ok(request, method, array=[self._general_entry(state)])]
+            return [_ok(request, method, array=[
+                self._general_entry(view, stats) for view, stats in entries
+            ])]
         if method == "stor.getStorGeneral":
-            return [_ok(request, method, array=[self._volume(state)])]
+            return [_ok(request, method, array=volumes)]
         return None
 
     def transform(self, method, request, response, state):
         if not self.active(state):
             return response
+        entries = self._entries(state)
+        volumes = [self._volume(view, stats) for view, stats in entries]
+
+        # Observable notifications may not carry a "result" field.  Rewrite
+        # the array for both messages while preserving the rest.
+        if method == "stor.listStor" and isinstance(response.get("array"), list):
+            patched = dict(response)
+            patched["array"] = volumes
+            return patched
+        if method == "stor.general" and isinstance(response.get("array"), list):
+            patched = dict(response)
+            patched["array"] = [
+                self._general_entry(view, stats) for view, stats in entries
+            ]
+            return patched
+        if method == "stor.state2" and isinstance(response.get("state"), list):
+            patched = dict(response)
+            patched["state"] = [
+                self._state_entry(view, stats) for view, stats in entries
+            ]
+            return patched
+
         # Never turn an upstream failure (expired session, permission error)
         # into a successful storage view.  Only enrich successful responses.
         if response.get("result") != "succ":
             return response
         if method == "stor.getUserStorage":
             patched = dict(response)
-            patched.setdefault("uid", 1000)
-            patched["stor"] = [self._user_storage(state)]
-            patched["data"] = {"stor": patched["stor"]}
+            stor = [self._user_storage(view, stats) for view, stats in entries]
+            patched["stor"] = stor
+            data = dict(response.get("data") or {})
+            data["stor"] = stor
+            patched["data"] = data
             return patched
         if method == "stor.calcSpace":
-            volume = self._volume(state)
+            space = self._space(entries)
             patched = dict(response)
-            patched["fssizeStor"] = volume["fssize"]
-            patched["frsizeStor"] = volume["frsize"]
-            patched["storTotal"] = 1
-            patched["HDD"] = 0
-            patched["SSD"] = 1
-            patched["USB"] = 0
+            patched.update(space)
             patched.setdefault("fssizeSys", 0)
             patched.setdefault("frsizeSys", 0)
-            patched["sysDiskType"] = "SSD"
-            patched["data"] = {
-                "fssizeSys": patched["fssizeSys"],
-                "frsizeSys": patched["frsizeSys"],
-                "storTotal": 1,
-                "fssizeStor": volume["fssize"],
-                "frsizeStor": volume["frsize"],
-                "HDD": 0,
-                "SSD": 1,
-                "USB": 0,
-                "sysDiskType": "SSD",
-            }
+            # The UI renders this value through deviceInformation.ssd / .hdd
+            # (and shows the raw literal "tips.unknown" for an empty string).
+            # Report the media type measured from a ready volume's backing
+            # filesystem; an undetectable type stays empty on purpose.
+            sys_disk_type = ""
+            for view, stats in entries:
+                if not stats.get("ready"):
+                    continue
+                detected = _entry_disk_type(view, stats)
+                if detected in ("ssd", "hdd"):
+                    sys_disk_type = detected
+                    break
+            if not patched.get("sysDiskType"):
+                patched["sysDiskType"] = sys_disk_type
+            data = dict(response.get("data") or {})
+            data.update(space)
+            data.setdefault("fssizeSys", patched["fssizeSys"])
+            data.setdefault("frsizeSys", patched["frsizeSys"])
+            if not data.get("sysDiskType"):
+                data["sysDiskType"] = patched["sysDiskType"]
+            patched["data"] = data
+            return patched
+        if method == "stor.state":
+            patched = dict(response)
+            patched["state"] = [
+                self._state_entry(view, stats) for view, stats in entries
+            ]
+            return patched
+        if method == "stor.getStorGeneral":
+            patched = dict(response)
+            patched["array"] = volumes
             return patched
         return response
 
@@ -415,9 +729,15 @@ class ProviderRegistry:
             for method in provider.immediate_methods():
                 self._immediate[method] = provider
 
-    def immediate(self, method: str, request: Dict, state: BridgeState) -> Optional[List[Dict]]:
+    def is_immediate(self, method: str) -> bool:
+        return method in self._immediate
+
+    def immediate(self, method: str, request: Dict, state: BridgeState,
+                  *, authorized: bool = True) -> Optional[List[Dict]]:
         provider = self._immediate.get(method)
         if provider is None:
+            return None
+        if provider.requires_auth and not authorized:
             return None
         return provider.immediate(method, request, state)
 

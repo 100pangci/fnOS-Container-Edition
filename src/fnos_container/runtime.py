@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shlex
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -104,14 +106,36 @@ class RunSpec:
     http_port: int
     https_port: int
     extra_ports: list
-    volumes: list          # list of (host_path, container_path, relabel: bool)
+    volumes: list          # list of (host_path, container_path, options)
     environment: dict
     ulimit_core_zero: bool = True
     devices: list = field(default_factory=list)   # opt-in, e.g. ["/dev/loop12"]
     cap_add: list = field(default_factory=list)   # opt-in, e.g. ["SYS_ADMIN"]
+    # Opt-in seccomp profile (io_uring).  Derived from the runtime's own
+    # default profile; SELinux stays enforcing.
+    seccomp_profile: Optional[str] = None
     # Container port that host ``http_port`` is published to.  Defaults to
     # nginx (5666); the storage simulation publishes to the bridge instead.
     container_http_port: int = 5666
+
+
+def _volume_options(options) -> str:
+    """Normalise a volume option triple into a Podman/Docker suffix.
+
+    Older callers passed a boolean for SELinux relabelling; accept that for
+    compatibility but never emit an empty ``:`` suffix.
+    """
+    if options is True:
+        options = "Z"
+    elif options is False or options is None:
+        options = ""
+    if not isinstance(options, str):
+        raise ValueError(f"invalid volume mount options: {options!r}")
+    allowed = {"Z", "z", "ro", "rw"}
+    for item in filter(None, options.split(",")):
+        if item not in allowed:
+            raise ValueError(f"invalid volume mount option: {item!r}")
+    return options
 
 
 def build_run_args(spec: RunSpec) -> list:
@@ -119,16 +143,27 @@ def build_run_args(spec: RunSpec) -> list:
         spec.runtime, "run", "-d",
         "--name", spec.name,
         "--hostname", spec.hostname,
-        "--systemd=always",
         "-p", f"{spec.http_port}:{spec.container_http_port}",
         "-p", f"{spec.https_port}:5667",
     ]
+    # --systemd is a Podman flag.  Docker rejects it outright; Docker users
+    # need the systemd stop signal instead, and rootless Docker systemd
+    # support remains experimental (documented, not assumed).
+    if spec.runtime == "podman":
+        args += ["--systemd=always"]
+    elif spec.runtime == "docker":
+        args += ["--stop-signal", "SIGRTMIN+3"]
     for port in spec.extra_ports:
         args += ["-p", str(port)]
     if spec.ulimit_core_zero:
         args += ["--ulimit", "core=0:0"]
-    for host_path, container_path, relabel in spec.volumes:
-        suffix = ":Z" if relabel else ""
+    if spec.seccomp_profile:
+        if not os.path.isfile(spec.seccomp_profile):
+            raise ValueError(f"seccomp profile not found: {spec.seccomp_profile}")
+        args += ["--security-opt", f"seccomp={spec.seccomp_profile}"]
+    for host_path, container_path, options in spec.volumes:
+        options = _volume_options(options)
+        suffix = f":{options}" if options else ""
         args += ["-v", f"{host_path}:{container_path}{suffix}"]
     for device in spec.devices:
         args += ["--device", device]
@@ -140,13 +175,26 @@ def build_run_args(spec: RunSpec) -> list:
     return args
 
 
-def seed_volume(runtime: str, image: str, container_dir: str, host_dir: str) -> bool:
-    """Copy an image directory into an empty host directory (first start)."""
+def seed_volume(runtime: str, image: str, container_dir: str, host_dir: str,
+                options: str = "Z") -> bool:
+    """Copy an image directory into an empty host directory (first start).
+
+    ``options`` controls SELinux relabelling exactly like a normal bind mount;
+    callers must pass the deployment's configured label policy instead of
+    assuming ``:Z``.  The helper runs without network access and without
+    privilege escalation.
+    """
+    options = _volume_options(options)
+    suffix = f":{options}" if options else ""
+    script = (
+        'if [ -z "$(ls -A /seed-target 2>/dev/null)" ]; then '
+        f'cp -a {shlex.quote(container_dir)}/. /seed-target/; fi'
+    )
     proc = run([
-        runtime, "run", "--rm", "--entrypoint", "/bin/sh",
-        "-v", f"{host_dir}:/seed-target:Z",
-        image, "-c",
-        f"if [ -z \"$(ls -A /seed-target 2>/dev/null)\" ]; then "
-        f"cp -a {container_dir}/. /seed-target/; fi",
+        runtime, "run", "--rm", "--network", "none",
+        "--security-opt", "no-new-privileges",
+        "--entrypoint", "/bin/sh",
+        "-v", f"{host_dir}:/seed-target{suffix}",
+        image, "-c", script,
     ], check=False)
     return proc.returncode == 0

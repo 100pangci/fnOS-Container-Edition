@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import time
 import urllib.parse
+from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
 from .protocol import (
@@ -35,6 +37,69 @@ from .providers import BridgeState, ProviderRegistry
 MAX_PENDING = 4096
 HANDSHAKE_TIMEOUT = 15.0
 ERROR_BODY_TIMEOUT = 10.0
+
+# fnOS frontend login / session-refresh methods.  A successful response from
+# one of these is the only thing that enables synthetic replies on this
+# connection.
+LOGIN_METHODS = {
+    "user.login",
+    "user.loginVerify",
+    "user.loginIntl",
+    "user.tokenLogin",
+    "user.authToken",
+}
+LOGOUT_METHODS = {"user.logout"}
+# Frontend session errors: 4224 triggers a token refresh, 65534 forces a
+# re-login.  Synthetic metadata must stop until a login/refresh succeeds.
+AUTH_ERRNOS = {4224, 65534}
+# A connection that has not carried a successful upstream RPC for this long is
+# treated as stale: synthetic replies are disabled and the request is forwarded
+# so the real session state is observed.
+AUTH_FRESH_SECONDS = 600.0
+
+
+def _is_login_method(method: str) -> bool:
+    if method in LOGIN_METHODS:
+        return True
+    return method.endswith((".login", ".loginVerify", ".loginIntl",
+                             ".tokenLogin", ".authToken"))
+
+
+@dataclass
+class ConnectionAuth:
+    """Per-WebSocket authentication state observed by the bridge.
+
+    The bridge cannot verify fnOS' HMAC signatures itself.  It therefore only
+    synthesizes read-only metadata after the upstream has demonstrably accepted
+    a login/refresh on the same connection, and it forwards (rather than
+    synthesizes) whenever that evidence is missing or stale.  Upstream
+    authentication failures immediately disable synthesis.
+    """
+
+    authenticated: bool = False
+    last_success: float = 0.0
+    # fnOS sends the login credential envelope as {"req": "encrypted", ...}
+    # without a top-level reqid, so it cannot be matched by reqid.  Remember
+    # that an encrypted exchange is in flight and treat its successful response
+    # as the login proof.
+    login_pending: bool = False
+
+    def authorized(self) -> bool:
+        if not self.authenticated:
+            return False
+        return (time.monotonic() - self.last_success) <= AUTH_FRESH_SECONDS
+
+    def login_success(self) -> None:
+        self.authenticated = True
+        self.last_success = time.monotonic()
+
+    def upstream_success(self) -> None:
+        if self.authenticated:
+            self.last_success = time.monotonic()
+
+    def reset(self) -> None:
+        self.authenticated = False
+        self.last_success = 0.0
 
 
 def _netloc(host: str, port: int) -> str:
@@ -272,6 +337,7 @@ class BridgeProxy:
         up_reader, up_writer = await self._open_upstream()
         client_write_lock = asyncio.Lock()
         pending: Dict[str, Tuple[str, Dict]] = {}
+        auth = ConnectionAuth()
         try:
             headers = [
                 (key, value)
@@ -334,12 +400,12 @@ class BridgeProxy:
             tasks = [
                 asyncio.create_task(
                     self._pump_client_to_upstream(
-                        reader, up_writer, writer, client_write_lock, pending
+                        reader, up_writer, writer, client_write_lock, pending, auth
                     )
                 ),
                 asyncio.create_task(
                     self._pump_upstream_to_client(
-                        up_reader, writer, client_write_lock, pending
+                        up_reader, writer, client_write_lock, pending, auth
                     )
                 ),
             ]
@@ -379,7 +445,7 @@ class BridgeProxy:
             await writer.drain()
 
     async def _pump_client_to_upstream(
-        self, reader, up_writer, client_writer, client_lock, pending
+        self, reader, up_writer, client_writer, client_lock, pending, auth
     ) -> None:
         assembler = MessageAssembler()
         try:
@@ -403,14 +469,25 @@ class BridgeProxy:
                     method = request.get("req") if request else None
                     reqid = request.get("reqid") if request else None
                     key = _reqid_key(reqid)
+                    if method == "encrypted":
+                        auth.login_pending = True
+                        self.log("encrypted request observed; awaiting upstream result")
                     if method and key is not None:
                         self.log(f"request {method} ({reqid})")
-                        synthetic = self.registry.immediate(method, request, self.state)
+                        synthetic = self.registry.immediate(
+                            method, request, self.state,
+                            authorized=auth.authorized(),
+                        )
                         if synthetic is not None:
                             for reply in synthetic:
                                 await self._send_text(client_writer, client_lock, dumps_rpc(reply))
                             self.log(f"answered {method} ({reqid}) through provider")
                             continue
+                        if self.registry.is_immediate(method):
+                            self.log(
+                                f"forwarding {method} ({reqid}) without synthesis: "
+                                "no fresh authenticated upstream login"
+                            )
                         if len(pending) >= MAX_PENDING:
                             pending.pop(next(iter(pending)), None)
                         pending[key] = (method, request)
@@ -420,7 +497,7 @@ class BridgeProxy:
             pass
 
     async def _pump_upstream_to_client(
-        self, reader, client_writer, client_lock, pending
+        self, reader, client_writer, client_lock, pending, auth
     ) -> None:
         assembler = MessageAssembler()
         while True:
@@ -450,10 +527,37 @@ class BridgeProxy:
                 if info is not None:
                     method = method or info[0]
                     request = info[1]
-                if method and isinstance(response, dict):
-                    if response.get("result") == "fail":
+                if (isinstance(response, dict) and auth.login_pending
+                        and response.get("result") in ("succ", "fail")):
+                    auth.login_pending = False
+                    if response.get("result") == "succ":
+                        auth.login_success()
+                        self.log("authenticated upstream via encrypted login")
+                    else:
+                        auth.reset()
                         self.log(
-                            f"upstream fail {method} errno={response.get('errno')} "
+                            "encrypted login failed upstream; synthesis disabled"
+                        )
+                if method and isinstance(response, dict):
+                    result = response.get("result")
+                    errno = response.get("errno")
+                    if result == "fail" and errno in AUTH_ERRNOS:
+                        if auth.authenticated:
+                            self.log(
+                                f"session rejected upstream (errno={errno}); "
+                                "synthetic replies disabled"
+                            )
+                        auth.reset()
+                    elif result == "succ" and _is_login_method(method):
+                        auth.login_success()
+                        self.log(f"authenticated upstream via {method}")
+                    elif result == "succ" and method in LOGOUT_METHODS:
+                        auth.reset()
+                    elif result == "succ":
+                        auth.upstream_success()
+                    if result == "fail":
+                        self.log(
+                            f"upstream fail {method} errno={errno} "
                             f"errmsg={response.get('errmsg', '')!r}"
                         )
                     patched = self.registry.transform(method, request, response, self.state)

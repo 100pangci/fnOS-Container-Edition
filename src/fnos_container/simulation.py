@@ -5,10 +5,16 @@ The service is the existing ``fnos_bridge`` proxy, run inside the fnOS
 container on loopback-to-nginx.  ``start`` publishes the host HTTP port to
 this bridge, so the browser receives a volume view without touching block
 devices, mounts or SELinux.  Only JSON-RPC metadata is rewritten.
+
+Every advertised volume must be a real bind mount inside the container.  The
+installer verifies ``/proc/self/mountinfo`` and ``statvfs`` before writing the
+service unit; it never creates the mount point itself, because doing so would
+silently fall back to the container's writable layer.
 """
 
 from __future__ import annotations
 
+import json
 import subprocess
 import time
 from pathlib import Path
@@ -19,15 +25,50 @@ from .runtime import RuntimeError_, detect_runtime, run
 SERVICE = "fnos-storage-simulation.service"
 SIM_DIR = "/usr/local/lib/fnos-container"
 UNIT_PATH = "/etc/systemd/system/" + SERVICE
+VOLUMES_FILE = SIM_DIR + "/volumes.json"
 BRIDGE_PORT = 5668
 NGINX_PORT = 5666
+
+_VERIFY_SCRIPT = r"""
+import json, os, sys
+volumes = json.load(sys.stdin)
+out = []
+for volume in volumes:
+    mount = volume["mount"]
+    entry = {"mount": mount, "mounted": False}
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.rstrip("\n").split(" ")
+                if len(parts) < 5:
+                    continue
+                # mountinfo octal-escapes spaces and similar characters.
+                point = parts[4].encode().decode("unicode_escape")
+                if point == mount:
+                    entry["mounted"] = True
+                    entry["fstype"] = parts[9] if len(parts) > 9 else ""
+                    break
+    except OSError as exc:
+        entry["error"] = str(exc)
+    try:
+        st = os.statvfs(mount)
+        unit = st.f_frsize or st.f_bsize
+        entry["total"] = int(unit * st.f_blocks)
+        entry["free"] = int(unit * st.f_bavail)
+        entry["readable"] = True
+    except OSError as exc:
+        entry["readable"] = False
+        entry["error"] = exc.strerror or str(exc)
+    out.append(entry)
+print(json.dumps(out, ensure_ascii=False))
+"""
 
 
 def bridge_source_dir() -> Path:
     return Path(__file__).resolve().parents[1] / "fnos_bridge"
 
 
-def build_unit(*, port: int, volume_mount: str, volume_size: int) -> str:
+def build_unit(*, port: int, volumes_file: str = VOLUMES_FILE) -> str:
     return (
         "[Unit]\n"
         "Description=fnOS storage metadata simulation bridge (no block devices)\n"
@@ -40,7 +81,7 @@ def build_unit(*, port: int, volume_mount: str, volume_size: int) -> str:
         "ExecStart=/usr/bin/python3 -m fnos_bridge.service"
         f" --listen 0.0.0.0:{port}"
         f" --upstream-host 127.0.0.1 --upstream-port {NGINX_PORT}"
-        f" --volume-mount {volume_mount} --volume-size {volume_size}"
+        f" --volumes-file {volumes_file}"
         " --allow-non-loopback\n"
         "Restart=on-failure\n"
         "RestartSec=2\n"
@@ -82,20 +123,111 @@ def copy_bridge(container: str, *, runtime: Optional[str] = None) -> None:
     run([runtime, "cp", str(src), f"{container}:{SIM_DIR}/"], check=True)
 
 
+def validate_volumes(volumes: list) -> list:
+    """Normalise and verify the volume list before it reaches the container."""
+    if not isinstance(volumes, list):
+        raise ValueError("volumes must be a list")
+    normalised = []
+    seen_mounts = set()
+    seen_ids = set()
+    for volume in volumes:
+        if not isinstance(volume, dict):
+            raise ValueError(f"invalid volume entry: {volume!r}")
+        mount = volume.get("mount")
+        if not isinstance(mount, str) or not (
+            mount.startswith("/vol") and mount[4:].isdigit() and int(mount[4:]) >= 1
+        ):
+            raise ValueError(f"volume mount must be /volN: {mount!r}")
+        volume_id = volume.get("id")
+        if not isinstance(volume_id, int) or volume_id != int(mount[4:]):
+            raise ValueError(f"volume id does not match mount: {mount!r}")
+        if mount in seen_mounts or volume_id in seen_ids:
+            raise ValueError(f"duplicate volume: {mount}")
+        seen_mounts.add(mount)
+        seen_ids.add(volume_id)
+        name = volume.get("name") or f"vol{volume_id}"
+        read_only = volume.get("readOnly", False)
+        if not isinstance(read_only, bool):
+            raise ValueError(f"volume readOnly must be boolean: {mount}")
+        disk_type = volume.get("diskType", "auto")
+        if disk_type not in ("auto", "ssd", "hdd"):
+            raise ValueError(f"invalid diskType for {mount}: {disk_type!r}")
+        normalised.append({
+            "mount": mount,
+            "id": volume_id,
+            "name": str(name),
+            "uuid": volume.get("uuid"),
+            "readOnly": read_only,
+            "diskType": disk_type,
+        })
+    return normalised
+
+
+def _verify_inside(container: str, volumes: list, *, runtime: str) -> list:
+    """Return mount/statvfs status for every volume, as seen in the container.
+
+    The script is passed as ``python3 -c`` and reads the volume list from
+    stdin, so no shell interpolation is involved.
+    """
+    payload = json.dumps(volumes, ensure_ascii=False)
+    proc = _exec(
+        container,
+        ["/usr/bin/python3", "-c", _VERIFY_SCRIPT],
+        runtime=runtime,
+        check=False,
+        input_text=payload,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError_(f"volume verification failed inside container: {detail}")
+    try:
+        data = json.loads(proc.stdout or "[]")
+    except ValueError as exc:
+        raise RuntimeError_(f"volume verification returned invalid JSON: {exc}") from exc
+    if not isinstance(data, list):
+        raise RuntimeError_("volume verification returned invalid data")
+    return data
+
+
 def install(container: str, *, runtime: Optional[str] = None,
-            port: int = BRIDGE_PORT, volume_mount: str = "/vol1",
-            volume_size: int = 8 * 1024 ** 3, restart: bool = False) -> dict:
+            port: int = BRIDGE_PORT, volumes: Optional[list] = None,
+            restart: bool = False) -> dict:
     runtime = runtime or detect_runtime()
+    volumes = validate_volumes(volumes or [])
     if not wait_for_systemd(container, runtime=runtime):
         raise RuntimeError_("container systemd did not become ready")
     probe = _exec(container, ["sh", "-c", "test -x /usr/bin/python3"], runtime=runtime,
                   check=False)
     if probe.returncode != 0:
         raise RuntimeError_("container has no /usr/bin/python3; cannot run storage simulation")
-    _exec(container, ["mkdir", "-p", volume_mount], runtime=runtime, check=False)
+
+    if volumes:
+        verified = _verify_inside(container, volumes, runtime=runtime)
+        failed = [
+            item for item in verified
+            if not item.get("mounted") or not item.get("readable")
+        ]
+        if failed:
+            detail = ", ".join(
+                f"{item.get('mount')}: "
+                f"{'not a mount point' if not item.get('mounted') else item.get('error', 'unreadable')}"
+                for item in failed
+            )
+            raise RuntimeError_(
+                "refusing to advertise volumes that are not real container mounts: "
+                + detail
+                + "; check the host bind mounts instead of letting the container "
+                  "create a directory on its writable layer"
+            )
 
     copy_bridge(container, runtime=runtime)
-    unit = build_unit(port=port, volume_mount=volume_mount, volume_size=volume_size)
+    payload = json.dumps(volumes, indent=2, ensure_ascii=False) + "\n"
+    _exec(container, ["sh", "-c",
+                      f"mkdir -p {SIM_DIR} && cat > {VOLUMES_FILE}.tmp && "
+                      f"mv {VOLUMES_FILE}.tmp {VOLUMES_FILE}"],
+          runtime=runtime, input_text=payload)
+
+    unit = build_unit(port=port)
     current = _exec(container, ["cat", UNIT_PATH], runtime=runtime, check=False)
     changed = (current.returncode != 0 or (current.stdout or "") != unit)
     if changed:
@@ -133,11 +265,19 @@ def status(container: str, *, runtime: Optional[str] = None) -> dict:
                    check=False)
     pid = _exec(container, ["systemctl", "show", SERVICE, "-p", "MainPID", "--value"],
                 runtime=runtime, check=False)
+    volumes = []
+    raw = _exec(container, ["cat", VOLUMES_FILE], runtime=runtime, check=False)
+    if raw.returncode == 0 and (raw.stdout or "").strip():
+        try:
+            volumes = json.loads(raw.stdout)
+        except ValueError:
+            volumes = []
     return {
         "service": SERVICE,
         "installed": unit.returncode == 0,
         "active": (active.stdout or "").strip() == "active",
         "pid": (pid.stdout or "").strip(),
+        "volumes": volumes,
     }
 
 
@@ -149,13 +289,13 @@ def uninstall(container: str, *, runtime: Optional[str] = None,
     _exec(container, ["rm", "-f", UNIT_PATH], runtime=runtime, check=False)
     _exec(container, ["systemctl", "daemon-reload"], runtime=runtime, check=False)
     if remove_files:
-        _exec(container, ["rm", "-rf", SIM_DIR + "/fnos_bridge"], runtime=runtime,
-              check=False)
+        _exec(container, ["rm", "-rf", SIM_DIR + "/fnos_bridge",
+                          VOLUMES_FILE], runtime=runtime, check=False)
     return status(container, runtime=runtime)
 
 
 __all__ = [
-    "SERVICE", "SIM_DIR", "UNIT_PATH", "BRIDGE_PORT", "NGINX_PORT",
+    "SERVICE", "SIM_DIR", "UNIT_PATH", "VOLUMES_FILE", "BRIDGE_PORT", "NGINX_PORT",
     "bridge_source_dir", "build_unit", "wait_for_systemd", "copy_bridge",
-    "install", "status", "uninstall",
+    "validate_volumes", "install", "status", "uninstall",
 ]

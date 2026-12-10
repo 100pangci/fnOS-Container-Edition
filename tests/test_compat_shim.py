@@ -152,12 +152,14 @@ class InstallerTests(unittest.TestCase):
         joined = [" ".join(c) for c, _ in calls]
         self.assertTrue(any("cp" in line and "fnos-test:" in line for line in joined))
         self.assertTrue(any("systemctl restart trim_main.service" in line for line in joined))
-        dropin_writes = [text for cmd, text in calls if "-c" in cmd]
-        self.assertTrue(dropin_writes)
-        self.assertIn(
-            "Environment=LD_PRELOAD=/usr/local/lib/fnos-container/volume_semantics.so",
-            dropin_writes[0],
-        )
+        dropin_writes = [text for cmd, text in calls if "-c" in cmd and text]
+        self.assertTrue(any(
+            "Environment=LD_PRELOAD=/usr/local/lib/fnos-container/volume_semantics.so"
+            in text for text in dropin_writes
+        ))
+        self.assertTrue(any(
+            text.startswith("custom:") for text in dropin_writes
+        ))
 
     def test_install_rejects_unsafe_service_name(self):
         with self.assertRaises(volume_compat.RuntimeError):

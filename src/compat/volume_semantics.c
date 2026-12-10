@@ -74,12 +74,18 @@ static int log_fd = -1;
 static unsigned long log_count;
 
 typedef int (*unlinkat_fn)(int, const char *, int);
+typedef int (*rename_fn)(const char *, const char *);
+typedef int (*renameat_fn)(int, const char *, int, const char *);
+typedef int (*renameat2_fn)(int, const char *, int, const char *, unsigned int);
 typedef long (*syscall_fn)(long, ...);
 typedef int (*setxattr_fn)(const char *, const char *, const void *, size_t, int);
 typedef int (*lsetxattr_fn)(const char *, const char *, const void *, size_t, int);
 typedef int (*fsetxattr_fn)(int, const char *, const void *, size_t, int);
 
 static unlinkat_fn real_unlinkat;
+static rename_fn real_rename;
+static renameat_fn real_renameat;
+static renameat2_fn real_renameat2;
 static syscall_fn real_syscall;
 static setxattr_fn real_setxattr;
 static lsetxattr_fn real_lsetxattr;
@@ -88,6 +94,9 @@ static fsetxattr_fn real_fsetxattr;
 static void compat_init(void)
 {
     real_unlinkat = (unlinkat_fn)dlsym(RTLD_NEXT, "unlinkat");
+    real_rename = (rename_fn)dlsym(RTLD_NEXT, "rename");
+    real_renameat = (renameat_fn)dlsym(RTLD_NEXT, "renameat");
+    real_renameat2 = (renameat2_fn)dlsym(RTLD_NEXT, "renameat2");
     real_syscall = (syscall_fn)dlsym(RTLD_NEXT, "syscall");
     real_setxattr = (setxattr_fn)dlsym(RTLD_NEXT, "setxattr");
     real_lsetxattr = (lsetxattr_fn)dlsym(RTLD_NEXT, "lsetxattr");
@@ -419,55 +428,179 @@ static int apply_fsetxattr(void *ctx, const char *name, const void *value, size_
 /* Trash + purge                                                             */
 /* ------------------------------------------------------------------------- */
 
-static int ensure_trash_dir(const struct vol_path *vp)
+/* Open "/volN/UID" without following a symlink at any level. */
+static int open_volume_base(const struct vol_path *vp)
 {
-    char local[PATH_MAX];
-    if (snprintf(local, sizeof(local), "%s/.@#local", vp->base) >= (int)sizeof(local)) {
-        errno = ENAMETOOLONG;
-        return -1;
-    }
-    bool created = false;
-    if (mkdir(local, 0700) == 0) {
-        created = true;
-        compat_log("trash: created %s", local);
-    } else if (errno != EEXIST) {
-        return -1;
-    }
-    struct stat st;
-    if (lstat(local, &st) != 0) {
-        return -1;
-    }
-    if (!S_ISDIR(st.st_mode)) {
-        errno = ENOTDIR;
-        return -1;
-    }
-    if (created) {
-        (void)chown(local, vp->uid, (gid_t)-1);
-    }
-    created = false;
-    if (mkdir(vp->trashdir, 0700) == 0) {
-        created = true;
-        compat_log("trash: created %s", vp->trashdir);
-    } else if (errno != EEXIST) {
-        return -1;
-    }
-    if (lstat(vp->trashdir, &st) != 0) {
-        return -1;
-    }
-    if (!S_ISDIR(st.st_mode)) {
-        errno = ENOTDIR;
-        return -1;
-    }
-    if (created) {
-        (void)chown(vp->trashdir, vp->uid, (gid_t)-1);
-    }
-    return 0;
+    return open(vp->base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 }
 
-static const char *path_basename(const char *path)
+/*
+ * Resolve vp->rel relative to the volume base using directory file descriptors
+ * and O_NOFOLLOW.  Returns an fd for the final component's parent directory and
+ * writes the final component name to ``final``.  This pins the lookup path so
+ * an intermediate symlink swap cannot redirect rename/unlink outside the
+ * volume.
+ */
+static int open_relative_parent(const struct vol_path *vp, char *final, size_t cap)
 {
-    const char *slash = strrchr(path, '/');
-    return slash ? slash + 1 : path;
+    int dirfd = open_volume_base(vp);
+    if (dirfd < 0) {
+        return -1;
+    }
+    const char *part = vp->rel;
+    for (;;) {
+        const char *slash = strchr(part, '/');
+        if (slash == NULL) {
+            size_t len = strlen(part);
+            if (len == 0 || len >= cap) {
+                close(dirfd);
+                errno = ENAMETOOLONG;
+                return -1;
+            }
+            memcpy(final, part, len);
+            final[len] = '\0';
+            return dirfd;
+        }
+        size_t len = (size_t)(slash - part);
+        char component[256];
+        if (len == 0 || len >= sizeof(component)) {
+            close(dirfd);
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        memcpy(component, part, len);
+        component[len] = '\0';
+        int next = openat(dirfd, component,
+                          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int saved = errno;
+        close(dirfd);
+        if (next < 0) {
+            errno = saved;
+            return -1;
+        }
+        dirfd = next;
+        part = slash + 1;
+    }
+}
+
+/*
+ * Walk the "/"-separated relative path ``rel`` below ``root`` without
+ * following symlinks, optionally creating each component (owned by ``uid``)
+ * as a 0700 directory.  Returns an fd for the final directory.
+ */
+static int open_dir_at(int root, const char *rel, bool create, uid_t uid)
+{
+    int dirfd = dup(root);
+    if (dirfd < 0) {
+        return -1;
+    }
+    const char *part = rel;
+    while (part != NULL && *part != '\0') {
+        const char *slash = strchr(part, '/');
+        size_t len = slash ? (size_t)(slash - part) : strlen(part);
+        char component[256];
+        if (len == 0 || len >= sizeof(component)) {
+            close(dirfd);
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        memcpy(component, part, len);
+        component[len] = '\0';
+        int next = openat(dirfd, component,
+                          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next < 0 && errno == ENOENT && create) {
+            if (mkdirat(dirfd, component, 0700) == 0) {
+                next = openat(dirfd, component,
+                              O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (next >= 0) {
+                    (void)fchown(next, uid, (gid_t)-1);
+                }
+            } else if (errno == EEXIST) {
+                next = openat(dirfd, component,
+                              O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            }
+        }
+        int saved = errno;
+        close(dirfd);
+        if (next < 0) {
+            errno = saved;
+            return -1;
+        }
+        dirfd = next;
+        part = slash ? slash + 1 : NULL;
+    }
+    return dirfd;
+}
+
+/*
+ * Open (and if necessary create) "/volN/UID/.@#local/trash" without following
+ * symlinks.  Returns the trash directory fd.  The caller owns the fd.
+ *
+ * The trash directory always exists directly below the user root (it is what
+ * fnOS lists as the recycle bin).  ``rel_dir`` is the directory component of
+ * the file being trashed below the user root: fnOS keeps the original
+ * directory structure inside the trash so that a restore can rebuild the
+ * original path, so the entry is moved to
+ * "/volN/UID/.@#local/trash/<rel_dir>/<name>".
+ */
+static int open_trash_dir(const struct vol_path *vp, const char *rel_dir, int *base_out)
+{
+    int base = open_volume_base(vp);
+    if (base < 0) {
+        return -1;
+    }
+    bool created_local = false;
+    if (mkdirat(base, ".@#local", 0700) == 0) {
+        created_local = true;
+    } else if (errno != EEXIST) {
+        close(base);
+        return -1;
+    }
+    int local = openat(base, ".@#local",
+                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (local < 0) {
+        close(base);
+        return -1;
+    }
+    if (created_local) {
+        (void)fchown(local, vp->uid, (gid_t)-1);
+        compat_log("trash: created %s/.@#local", vp->base);
+    }
+    bool created_trash = false;
+    if (mkdirat(local, "trash", 0700) == 0) {
+        created_trash = true;
+    } else if (errno != EEXIST) {
+        close(local);
+        close(base);
+        return -1;
+    }
+    int trash = openat(local, "trash",
+                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int saved = errno;
+    close(local);
+    if (trash < 0) {
+        close(base);
+        errno = saved;
+        return -1;
+    }
+    if (created_trash) {
+        (void)fchown(trash, vp->uid, (gid_t)-1);
+        compat_log("trash: created %s/.@#local/trash", vp->base);
+    }
+    if (rel_dir != NULL && *rel_dir != '\0') {
+        int dir = open_dir_at(trash, rel_dir, true, vp->uid);
+        if (dir < 0) {
+            saved = errno;
+            close(trash);
+            close(base);
+            errno = saved;
+            return -1;
+        }
+        close(trash);
+        trash = dir;
+    }
+    *base_out = base;
+    return trash;
 }
 
 static int json_escape(const char *src, char *dst, size_t cap)
@@ -500,33 +633,126 @@ static int json_escape(const char *src, char *dst, size_t cap)
     return 0;
 }
 
-static void trash_append_index(const struct vol_path *vp, const char *entry,
-                               const char *original)
+/* Append a trash index record through the pinned base fd.  Returns 0 only
+ * after the record has been written and fsynced; the caller rolls the rename
+ * back on failure so a file is never silently lost from the trash index. */
+static int trash_append_index(int base, const char *entry, const char *original)
 {
-    char index[PATH_MAX];
-    if (snprintf(index, sizeof(index), "%s/.@#local/trash-index.jsonl", vp->base) >=
-        (int)sizeof(index)) {
-        return;
-    }
     char entry_esc[512];
     char original_esc[PATH_MAX + 64];
     if (json_escape(entry, entry_esc, sizeof(entry_esc)) != 0 ||
         json_escape(original, original_esc, sizeof(original_esc)) != 0) {
-        return;
+        return -1;
     }
-    int fd = open(index, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    int local = openat(base, ".@#local",
+                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (local < 0) {
+        return -1;
+    }
+    int fd = openat(local, "trash-index.jsonl",
+                    O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int saved = errno;
     if (fd < 0) {
-        return;
+        close(local);
+        errno = saved;
+        return -1;
     }
     char line[PATH_MAX + 768];
     int n = snprintf(line, sizeof(line),
                      "{\"entry\":\"%s\",\"original\":\"%s\",\"time\":%ld}\n",
                      entry_esc, original_esc, (long)time(NULL));
+    int rc = -1;
     if (n > 0 && n < (int)sizeof(line)) {
-        ssize_t ignored = write(fd, line, (size_t)n);
-        (void)ignored;
+        size_t off = 0;
+        rc = 0;
+        while (off < (size_t)n) {
+            ssize_t written = write(fd, line + off, (size_t)n - off);
+            if (written < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                rc = -1;
+                break;
+            }
+            off += (size_t)written;
+        }
+        if (rc == 0 && fsync(fd) != 0) {
+            rc = -1;
+        }
     }
+    saved = errno;
     close(fd);
+    if (rc == 0 && fsync(local) != 0) {
+        rc = -1;
+    }
+    close(local);
+    errno = saved;
+    return rc;
+}
+
+/* Directory component of the original path below the user root.  fnOS
+ * expects the trash tree to mirror the original hierarchy; a flat entry
+ * would be restored only to the user root.  ``rel`` is the validated path
+ * below the user root and ``final`` its last component. */
+static int relative_parent(const char *rel, const char *final, char *out, size_t cap)
+{
+    size_t final_len = strlen(final);
+    size_t rel_len = strlen(rel);
+    size_t dir_len;
+    if (rel_len == final_len) {
+        /* Entry directly below the user root: no intermediate directory. */
+        dir_len = 0;
+    } else {
+        if (rel_len < final_len + 2 || rel[rel_len - final_len - 1] != '/') {
+            errno = EINVAL;
+            return -1;
+        }
+        dir_len = rel_len - final_len - 1;
+    }
+    if (dir_len >= cap) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(out, rel, dir_len);
+    out[dir_len] = '\0';
+    return 0;
+}
+
+/* The native recursive delete trashes every child first and then the (now
+ * empty) directory itself.  Its mirror directory in the trash already exists
+ * at that point, so moving the directory again would produce a confusing
+ * duplicate entry ("sub.1").  When the source directory is empty and the
+ * mirror exists, drop the source instead: the children that were just moved
+ * keep the entry restorable as a whole.  Returns 0 when handled. */
+static int merge_empty_dir(int parent, const char *final, int trash)
+{
+    struct stat st;
+    if (fstatat(trash, final, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(st.st_mode)) {
+        return -1;
+    }
+    int src = openat(parent, final, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (src < 0) {
+        return -1;
+    }
+    DIR *dir = fdopendir(src);
+    if (dir == NULL) {
+        close(src);
+        return -1;
+    }
+    bool empty = true;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        empty = false;
+        break;
+    }
+    closedir(dir);
+    if (!empty) {
+        return -1;
+    }
+    return unlinkat(parent, final, AT_REMOVEDIR);
 }
 
 static int move_to_trash(const char *path)
@@ -541,43 +767,111 @@ static int move_to_trash(const char *path)
         errno = ENAMETOOLONG;
         return -1;
     }
+
+    char final[256];
+    int parent = open_relative_parent(&vp, final, sizeof(final));
+    if (parent < 0) {
+        return -1;
+    }
     struct stat st;
-    if (lstat(absolute, &st) != 0) {
+    if (fstatat(parent, final, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        int saved = errno;
+        close(parent);
+        errno = saved;
         return -1;
     }
-    if (ensure_trash_dir(&vp) != 0) {
+
+    char rel_dir[PATH_MAX];
+    if (relative_parent(vp.rel, final, rel_dir, sizeof(rel_dir)) != 0) {
+        int saved = errno;
+        close(parent);
+        errno = saved;
         return -1;
     }
-    const char *base = path_basename(vp.rel);
-    if (*base == '\0' || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
-        errno = EINVAL;
+
+    int base = -1;
+    int trash = open_trash_dir(&vp, rel_dir, &base);
+    if (trash < 0) {
+        int saved = errno;
+        close(parent);
+        errno = saved;
         return -1;
     }
-    char dest[PATH_MAX];
+
+    /* Index entry path relative to the trash root, matching the on-disk
+     * hierarchy used by the native restore handler. */
+    char entry_rel[PATH_MAX];
+    int entry_len = rel_dir[0] == '\0'
+                        ? snprintf(entry_rel, sizeof(entry_rel), "%s", final)
+                        : snprintf(entry_rel, sizeof(entry_rel), "%s/%s", rel_dir, final);
+    if (entry_len < 0 || entry_len >= (int)sizeof(entry_rel)) {
+        close(trash);
+        close(base);
+        close(parent);
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+
+    int rc = -1;
+    int loop_errno = EEXIST;
+    char dest_name[300];
+    /*
+     * A directory emptied by the native per-child trash pass already has its
+     * mirror directory, and its children are in it.  Consume the empty source
+     * instead of creating a duplicate top-level entry ("sub.1").  Only the
+     * first candidate name is eligible: a suffixed name is a genuine second
+     * delete that must be kept separately.
+     */
+    if (S_ISDIR(st.st_mode) && fstatat(trash, final, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (merge_empty_dir(parent, final, trash) == 0) {
+            (void)fsync(parent);
+            compat_log("trash: merged emptied directory %s", absolute);
+            close(trash);
+            close(base);
+            close(parent);
+            return 0;
+        }
+    }
     for (int i = 0; i < TRASH_SUFFIX_MAX; i++) {
-        if (i == 0) {
-            if (snprintf(dest, sizeof(dest), "%s/%s", vp.trashdir, base) >= (int)sizeof(dest)) {
-                errno = ENAMETOOLONG;
-                return -1;
-            }
-        } else {
-            if (snprintf(dest, sizeof(dest), "%s/%s.%d", vp.trashdir, base, i) >=
-                (int)sizeof(dest)) {
-                errno = ENAMETOOLONG;
-                return -1;
-            }
+        int n = (i == 0)
+                    ? snprintf(dest_name, sizeof(dest_name), "%s", final)
+                    : snprintf(dest_name, sizeof(dest_name), "%s.%d", final, i);
+        if (n < 0 || n >= (int)sizeof(dest_name)) {
+            loop_errno = ENAMETOOLONG;
+            break;
         }
         struct stat dst_st;
-        if (lstat(dest, &dst_st) == 0) {
+        if (fstatat(trash, dest_name, &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
             continue;
         }
         if (errno != ENOENT) {
-            return -1;
+            loop_errno = errno;
+            break;
         }
-        if (renameat2(AT_FDCWD, absolute, AT_FDCWD, dest, RENAME_NOREPLACE) == 0) {
-            compat_log("trash: %s -> %s", absolute, dest);
-            trash_append_index(&vp, dest + strlen(vp.trashdir) + 1, absolute);
-            return 0;
+        char indexed[PATH_MAX];
+        int idx_len = (i == 0)
+                          ? snprintf(indexed, sizeof(indexed), "%s", entry_rel)
+                          : snprintf(indexed, sizeof(indexed), "%s.%d", entry_rel, i);
+        if (idx_len < 0 || idx_len >= (int)sizeof(indexed)) {
+            loop_errno = ENAMETOOLONG;
+            break;
+        }
+        /*
+         * Persist the index record before moving the entry.  A crash after the
+         * index write but before rename leaves a stale record whose entry does
+         * not exist (harmless); a crash after rename always has the record.
+         * If the index cannot be made durable, the source stays untouched.
+         */
+        if (trash_append_index(base, indexed, absolute) != 0) {
+            loop_errno = errno ? errno : EIO;
+            break;
+        }
+        if (renameat2(parent, final, trash, dest_name, RENAME_NOREPLACE) == 0) {
+            (void)fsync(parent);
+            (void)fsync(trash);
+            compat_log("trash: %s -> .@#local/trash/%s", absolute, indexed);
+            rc = 0;
+            break;
         }
         if (errno == EEXIST) {
             continue;
@@ -588,10 +882,16 @@ static int move_to_trash(const char *path)
          * trash entry and lose data.  Reporting the failure keeps the source
          * untouched, which is the safe outcome.
          */
-        return -1;
+        loop_errno = errno;
+        break;
     }
-    errno = EEXIST;
-    return -1;
+    close(trash);
+    close(base);
+    close(parent);
+    if (rc != 0) {
+        errno = loop_errno;
+    }
+    return rc;
 }
 
 /* Remove a directory tree without following symlinks. */
@@ -599,6 +899,13 @@ static int purge_dir_at(int parent_fd, const char *name)
 {
     int fd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
+        return -1;
+    }
+    struct stat dir_st;
+    if (fstat(fd, &dir_st) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
         return -1;
     }
     DIR *dir = fdopendir(fd);
@@ -629,6 +936,15 @@ static int purge_dir_at(int parent_fd, const char *name)
             rc = -1;
             break;
         }
+        /*
+         * Never recurse across a mount point.  Deleting a nested mount would
+         * erase data belonging to a different volume/filesystem.
+         */
+        if (st.st_dev != dir_st.st_dev) {
+            errno = EXDEV;
+            rc = -1;
+            break;
+        }
         if (S_ISDIR(st.st_mode)) {
             if (purge_dir_at(fd, ent->d_name) != 0) {
                 rc = -1;
@@ -646,8 +962,11 @@ static int purge_dir_at(int parent_fd, const char *name)
     return unlinkat(parent_fd, name, AT_REMOVEDIR);
 }
 
+static void prune_trash_parents(const char *path);
+
 static int purge_path(const char *path, bool is_dir)
 {
+    (void)is_dir;
     struct vol_path vp;
     if (parse_volume_path(path, &vp) != 0) {
         errno = EINVAL;
@@ -658,46 +977,35 @@ static int purge_path(const char *path, bool is_dir)
         errno = ENAMETOOLONG;
         return -1;
     }
-    if (!is_dir) {
-        if (unlink(absolute) == 0) {
-            compat_log("purge: file %s", absolute);
-            return 0;
-        }
+
+    char final[256];
+    int parent = open_relative_parent(&vp, final, sizeof(final));
+    if (parent < 0) {
+        return -1;
+    }
+    struct stat st;
+    if (fstatat(parent, final, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        int saved = errno;
+        close(parent);
+        errno = saved;
         return -1;
     }
     /*
-     * Split into parent + final component so the final openat uses
-     * O_NOFOLLOW.  The parent itself is resolved by the kernel; callers have
-     * already validated permissions.
+     * Use the object type observed through the pinned parent fd rather than
+     * trusting the caller-provided flag.  A race that swaps a directory for a
+     * symlink then hits unlinkat/openat(O_NOFOLLOW) instead of following it.
      */
-    char parent[PATH_MAX];
-    if (strlen(absolute) >= sizeof(parent)) {
-        errno = ENAMETOOLONG;
-        return -1;
-    }
-    strcpy(parent, absolute);
-    char *slash = strrchr(parent, '/');
-    if (slash == NULL || slash == parent) {
-        errno = EINVAL;
-        return -1;
-    }
-    const char *name = slash + 1;
-    if (*name == '\0' || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
-        errno = EINVAL;
-        return -1;
-    }
-    *slash = '\0';
-    int pfd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (pfd < 0) {
-        return -1;
-    }
-    int rc = purge_dir_at(pfd, name);
+    int rc = S_ISDIR(st.st_mode) ? purge_dir_at(parent, final)
+                                 : unlinkat(parent, final, 0);
     int saved = errno;
-    close(pfd);
-    errno = saved;
+    close(parent);
     if (rc == 0) {
-        compat_log("purge: dir %s", absolute);
+        compat_log("purge: %s %s", S_ISDIR(st.st_mode) ? "dir" : "file", absolute);
+        /* A permanent delete from the recycle bin leaves behind the empty
+         * mirror hierarchy, which fnOS would list as a bogus entry. */
+        prune_trash_parents(absolute);
     }
+    errno = saved;
     return rc;
 }
 
@@ -718,6 +1026,162 @@ static int handle_magic(long dirfd, const char *path, int flags)
 /* ------------------------------------------------------------------------- */
 /* Interposition                                                             */
 /* ------------------------------------------------------------------------- */
+
+static bool mentions_trash(const char *a, const char *b)
+{
+    return (a != NULL && strstr(a, ".@#local/trash") != NULL) ||
+           (b != NULL && strstr(b, ".@#local/trash") != NULL);
+}
+
+/*
+ * Drop the empty mirror directories that only existed to preserve the
+ * original hierarchy inside the trash.  The native restore handler moves the
+ * entry back to its original path and then purges the trash entry, leaving
+ * ".@#local/trash/<dir>/" behind; fnOS lists such shells as bogus recycle-bin
+ * entries, and they also block a later trash of the same directory name.
+ *
+ * Best effort only: unlinkat(AT_REMOVEDIR) fails on a non-empty directory, so
+ * a concurrent trash operation that added an entry keeps its parent.  Paths
+ * are resolved exactly like the caller resolved them (relative to the current
+ * working directory), which is what the kernel did for the rename/purge.
+ */
+static void prune_trash_parents(const char *path)
+{
+    static const char marker[] = "/.@#local/trash/";
+    if (path == NULL) {
+        return;
+    }
+    const char *hit = strstr(path, marker);
+    if (hit == NULL) {
+        return;
+    }
+    const char *rel = hit + sizeof(marker) - 1;
+    const char *slash = strrchr(rel, '/');
+    if (slash == NULL || slash == rel) {
+        /* Entry directly below the trash root: nothing to prune. */
+        return;
+    }
+    char rel_dir[PATH_MAX];
+    size_t dir_len = (size_t)(slash - rel);
+    if (dir_len >= sizeof(rel_dir)) {
+        return;
+    }
+    memcpy(rel_dir, rel, dir_len);
+    rel_dir[dir_len] = '\0';
+
+    char root[PATH_MAX];
+    size_t root_len = (size_t)(hit - path) + sizeof(marker) - 2; /* without '/' */
+    if (root_len >= sizeof(root)) {
+        return;
+    }
+    memcpy(root, path, root_len);
+    root[root_len] = '\0';
+
+    int fds[64];
+    const char *comps[64];
+    int depth = 0;
+    int dirfd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0) {
+        return;
+    }
+    char *part = rel_dir;
+    while (part != NULL && *part != '\0' && depth < (int)(sizeof(fds) / sizeof(fds[0]))) {
+        char *sep = strchr(part, '/');
+        if (sep != NULL) {
+            *sep = '\0';
+        }
+        int next = openat(dirfd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next < 0) {
+            /* A missing parent means an earlier prune already removed it. */
+            close(dirfd);
+            break;
+        }
+        fds[depth] = dirfd;
+        comps[depth] = part;
+        depth++;
+        dirfd = next;
+        part = sep != NULL ? sep + 1 : NULL;
+    }
+    close(dirfd);
+    for (int i = depth - 1; i >= 0; i--) {
+        int rc = unlinkat(fds[i], comps[i], AT_REMOVEDIR);
+        int saved = errno;
+        close(fds[i]);
+        if (rc != 0) {
+            for (int j = i - 1; j >= 0; j--) {
+                close(fds[j]);
+            }
+            errno = saved;
+            return;
+        }
+        compat_log("trash: pruned empty %s/%s", root, comps[i]);
+    }
+}
+
+int rename(const char *old_path, const char *new_path)
+{
+    pthread_once(&init_once, compat_init);
+    if (real_rename == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    int rc = real_rename(old_path, new_path);
+    if (rc == 0 && old_path != NULL && new_path != NULL &&
+        strstr(old_path, "/.@#local/trash/") != NULL &&
+        strstr(new_path, ".@#local/trash") == NULL) {
+        prune_trash_parents(old_path);
+    }
+    if (mentions_trash(old_path, new_path)) {
+        compat_log("rename(%s, %s)", old_path ? old_path : "(null)",
+                   new_path ? new_path : "(null)");
+    }
+    return rc;
+}
+
+int renameat(int olddirfd, const char *old_path, int newdirfd, const char *new_path)
+{
+    pthread_once(&init_once, compat_init);
+    if (real_renameat == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    int rc = real_renameat(olddirfd, old_path, newdirfd, new_path);
+    if (rc == 0 && old_path != NULL && new_path != NULL &&
+        (olddirfd == AT_FDCWD || old_path[0] == '/') &&
+        strstr(old_path, "/.@#local/trash/") != NULL &&
+        strstr(new_path, ".@#local/trash") == NULL) {
+        prune_trash_parents(old_path);
+    }
+    if (mentions_trash(old_path, new_path)) {
+        compat_log("renameat(%d, %s, %d, %s)", olddirfd,
+                   old_path ? old_path : "(null)", newdirfd,
+                   new_path ? new_path : "(null)");
+    }
+    return rc;
+}
+
+int renameat2(int olddirfd, const char *old_path, int newdirfd,
+              const char *new_path, unsigned int flags)
+{
+    pthread_once(&init_once, compat_init);
+    if (real_renameat2 == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    int rc = real_renameat2(olddirfd, old_path, newdirfd, new_path, flags);
+    if (rc == 0 && old_path != NULL && new_path != NULL &&
+        (olddirfd == AT_FDCWD || old_path[0] == '/') &&
+        strstr(old_path, "/.@#local/trash/") != NULL &&
+        strstr(new_path, ".@#local/trash") == NULL) {
+        prune_trash_parents(old_path);
+    }
+    if (mentions_trash(old_path, new_path)) {
+        compat_log("renameat2(%d, %s, %d, %s, %u)", olddirfd,
+                   old_path ? old_path : "(null)", newdirfd,
+                   new_path ? new_path : "(null)", flags);
+    }
+    return rc;
+}
 
 int unlinkat(int dirfd, const char *path, int flags)
 {
@@ -842,6 +1306,19 @@ static void test_paths(void)
     expect(parse_volume_path("/vol1/1000/a//b", &vp) != 0, "reject empty component");
 }
 
+static void test_relative_parent(void)
+{
+    char out[64];
+    expect(relative_parent("n.txt", "n.txt", out, sizeof(out)) == 0, "root entry accepted");
+    expect(out[0] == '\0', "root entry yields empty parent");
+    expect(relative_parent("sub/n.txt", "n.txt", out, sizeof(out)) == 0, "nested entry accepted");
+    expect(strcmp(out, "sub") == 0, "nested entry parent is sub");
+    expect(relative_parent("a/b/c.txt", "c.txt", out, sizeof(out)) == 0, "deep entry accepted");
+    expect(strcmp(out, "a/b") == 0, "deep entry parent is a/b");
+    expect(relative_parent("ab", "b", out, sizeof(out)) != 0, "non-boundary rejected");
+    expect(relative_parent("sub/", "x", out, sizeof(out)) != 0, "trailing slash rejected");
+}
+
 static void test_acl(void)
 {
     unsigned char fnos[36] = {
@@ -875,6 +1352,7 @@ static void test_acl(void)
 int main(void)
 {
     test_paths();
+    test_relative_parent();
     test_acl();
     if (failures != 0) {
         fprintf(stderr, "%d failure(s)\n", failures);

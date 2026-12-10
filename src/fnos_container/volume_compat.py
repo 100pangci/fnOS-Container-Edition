@@ -14,6 +14,7 @@ service).  It never touches host block devices or the container's mounts.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import shutil
 import subprocess
@@ -32,6 +33,23 @@ SERVICE_RE = re.compile(r"^[A-Za-z0-9_.@-]+\.service$")
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 SHIM_SOURCE = _REPO_ROOT / "src" / "compat" / "volume_semantics.c"
+VERSION_FILE = SHIM_DIR + "/volume_semantics.source.sha256"
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def source_version() -> Optional[str]:
+    """Return ``source:<sha256>`` for the current shim source, if present."""
+    try:
+        return "source:" + _sha256_file(SHIM_SOURCE)
+    except OSError:
+        return None
 
 
 def build_shim(output: Path, cc: Optional[str] = None, source: Optional[Path] = None) -> Path:
@@ -124,6 +142,7 @@ def install_shim(
     runtime = detect_runtime(runtime)
     _require_container(runtime, container)
 
+    custom = shim is not None
     if shim is None:
         tmpdir = tempfile.mkdtemp(prefix="fnos-shim-")
         shim = build_shim(Path(tmpdir) / SHIM_NAME, cc=cc)
@@ -131,11 +150,18 @@ def install_shim(
     if not shim.is_file():
         raise RuntimeError(f"shim not found: {shim}")
 
+    version = ("custom:" + _sha256_file(shim)) if custom else source_version()
     dropin = f"/etc/systemd/system/{service}.d/50-fnos-volume-semantics.conf"
     target = f"{SHIM_DIR}/{SHIM_NAME}"
     run([runtime, "exec", container, "mkdir", "-p", SHIM_DIR])
     run([runtime, "cp", str(shim), f"{container}:{target}"])
     run([runtime, "exec", container, "chmod", "0644", target])
+    if version:
+        run(
+            [runtime, "exec", "-i", container, "sh", "-c",
+             f"cat > {VERSION_FILE}"],
+            input_text=version + "\n",
+        )
 
     script = (
         f"set -eu; mkdir -p /etc/systemd/system/{service}.d; "
@@ -154,6 +180,7 @@ def install_shim(
         "service": service,
         "shim": target,
         "dropin": dropin,
+        "version": version,
         "restarted": restart,
     }
 
@@ -180,6 +207,7 @@ def uninstall_shim(
                 "rm",
                 "-f",
                 f"{SHIM_DIR}/{SHIM_NAME}",
+                VERSION_FILE,
             ],
             check=False,
         )
@@ -213,6 +241,14 @@ def shim_status(
     dropin_exists = run(
         [runtime, "exec", container, "test", "-f", dropin], check=False
     ).returncode == 0
+    version_result = run(
+        [runtime, "exec", container, "cat", VERSION_FILE], check=False
+    )
+    installed_version = (version_result.stdout or "").strip() or None
+    expected_version = source_version()
+    up_to_date = (
+        installed_version == expected_version if expected_version else None
+    )
     env = run(
         [runtime, "exec", container, "systemctl", "show", service, "-p", "Environment"],
         check=False,
@@ -258,6 +294,9 @@ def shim_status(
         "shim": target,
         "shim_installed": shim_exists,
         "dropin_installed": dropin_exists,
+        "installed_version": installed_version,
+        "expected_version": expected_version,
+        "up_to_date": up_to_date,
         "loaded_in_environment": loaded,
         "loaded_in_process": loaded_in_process,
         "service_state": active or "unknown",
@@ -295,6 +334,7 @@ def ensure_shim(
         status.get("shim_installed")
         and status.get("dropin_installed")
         and status.get("loaded_in_process")
+        and status.get("up_to_date") is not False
     ):
         return {**status, "action": "already-loaded"}
 
