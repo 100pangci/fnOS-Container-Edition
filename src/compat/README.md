@@ -6,12 +6,14 @@
 |---|---|---|
 | `storage_compat.c` | 只读诊断探针：记录 `is_trim_storage`/`is_dev_diskmapper` 调用 | 仅用于分析 |
 | `volume_semantics.c` | 卷语义 shim：在标准内核上恢复回收站 magic 与 ACL mask | opt-in，已实测 |
+| `perm_access.c` | 权限 shim：为 trimfs magic `faccessat` 做真实 POSIX/ACL 判定 | opt-in，已实测 |
 
 `volume_semantics.c` 的配置、启用步骤、安全边界与验证记录见
-[../../docs/volume-semantics.md](../../docs/volume-semantics.md)。它由
-`fnos-container compat build/install` 管理，或由配置项
-`volume_semantics: true` 在 `start`/`restart` 时自动安装；只注入
-`trim_main.service`，不涉及宿主机或块设备。
+[../../docs/volume-semantics.md](../../docs/volume-semantics.md)；`perm_access.c`
+见 [../../docs/perm-access.md](../../docs/perm-access.md)。两个 shim 都由
+`fnos-container compat build/install --kind volume|perm` 管理，或由配置项
+`volume_semantics: true` 在 `start`/`restart` 时一起安装。权限 shim 注入
+`trim_main.service` 与 `trim_upload.service`，两者都不涉及宿主机或块设备。
 
 ---
 

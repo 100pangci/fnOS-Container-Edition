@@ -254,10 +254,20 @@ See [examples/config.json](examples/config.json). The default location is
   defaults to `/vol1` and must be `/volN`. Changing these requires
   `start --replace`.
 - `volume_semantics` defaults to false. When true, `start`/`restart` injects
-  `volume_semantics.so` into `trim_main.service` (one service restart) to
-  restore trash syscalls and POSIX ACL mask repair on a standard kernel. It
-  does not change host mounts, block devices or SELinux. See
-  [docs/volume-semantics.md](docs/volume-semantics.md).
+  `volume_semantics.so` and `perm_access.so` into `trim_main.service`,
+  `trim_upload.service`, `finder_service.service` and
+  `filestor_service.service` (only units that are already running restart),
+  and writes both shims to the container's `/etc/ld.so.preload` so that
+  `sysinfo_service`, `trim_app_center`, sharing/backup services and
+  app-center children (which scrub their environment) also load them. This
+  restores trash syscalls, POSIX ACL mask repair and trimfs magic
+  `faccessat` permission checks on a standard kernel, and does not change
+  host mounts, block devices or SELinux. Inactive one-shot units only get the
+  drop-in and are never started as a side effect. The permission shim performs real POSIX/ACL
+  evaluation (ancestor search permission, strict ACL, symlink `NOFOLLOW`)
+  and never allows blindly. See
+  [docs/volume-semantics.md](docs/volume-semantics.md) and
+  [docs/perm-access.md](docs/perm-access.md).
 - `media_mounts` bind-mounts host directories into the container, e.g.
   `"/srv/media:/vol01"`. At this stage it is only an explicit mount point;
   fnOS volume registration is not implemented.

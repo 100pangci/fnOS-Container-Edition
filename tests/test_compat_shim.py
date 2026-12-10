@@ -74,7 +74,9 @@ class EnsureShimTests(unittest.TestCase):
              mock.patch.object(volume_compat, "wait_for_service", return_value=True), \
              mock.patch.object(volume_compat, "shim_status", return_value=status), \
              mock.patch.object(volume_compat, "install_shim") as installer:
-            info = volume_compat.ensure_shim("fnos-test")
+            info = volume_compat.ensure_shim(
+                "fnos-test", services=("trim_main.service",)
+            )
         installer.assert_not_called()
         self.assertEqual(info["action"], "already-loaded")
 
@@ -91,7 +93,9 @@ class EnsureShimTests(unittest.TestCase):
              mock.patch.object(volume_compat, "wait_for_service", return_value=True), \
              mock.patch.object(volume_compat, "shim_status", side_effect=[missing, loaded]), \
              mock.patch.object(volume_compat, "install_shim") as installer:
-            info = volume_compat.ensure_shim("fnos-test")
+            info = volume_compat.ensure_shim(
+                "fnos-test", services=("trim_main.service",)
+            )
         installer.assert_called_once()
         self.assertEqual(info["action"], "installed")
         self.assertTrue(info["loaded_in_process"])
@@ -152,12 +156,14 @@ class InstallerTests(unittest.TestCase):
         joined = [" ".join(c) for c, _ in calls]
         self.assertTrue(any("cp" in line and "fnos-test:" in line for line in joined))
         self.assertTrue(any("systemctl restart trim_main.service" in line for line in joined))
-        dropin_writes = [text for cmd, text in calls if "-c" in cmd]
-        self.assertTrue(dropin_writes)
-        self.assertIn(
-            "Environment=LD_PRELOAD=/usr/local/lib/fnos-container/volume_semantics.so",
-            dropin_writes[0],
-        )
+        dropin_writes = [text for cmd, text in calls if "-c" in cmd and text]
+        self.assertTrue(any(
+            "Environment=LD_PRELOAD=/usr/local/lib/fnos-container/volume_semantics.so"
+            in text for text in dropin_writes
+        ))
+        self.assertTrue(any(
+            text.startswith("custom:") for text in dropin_writes
+        ))
 
     def test_install_rejects_unsafe_service_name(self):
         with self.assertRaises(volume_compat.RuntimeError):

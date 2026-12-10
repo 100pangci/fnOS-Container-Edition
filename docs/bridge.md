@@ -17,8 +17,14 @@
   `getTrimMachineFeature` 超时；
 - `stor.listStor`、`stor.getUserStorage` 等存储接口没有可用的本地卷元数据。
 
-兼容桥位于浏览器与 fnOS HTTP 端口之间，按方法名选择“立即合成”或“改写上游
+兼容桥位于浏览器与 fnOS HTTP 端口之间，按方法名选择“延迟合成”或“改写上游
 响应”。它把 fnOS 前端需要的字段补齐，使页面能按正常路径渲染。
+
+延迟合成是安全边界的一部分：桥不会因为方法名匹配就直接返回模拟数据，而是
+先把同一个请求转发给 fnOS。只有上游接受该请求（签名有效、会话有效、主体有
+权限）后，桥才释放合成的只读数据；上游的认证失败或未知失败会原样返回给
+浏览器。因此错误 HMAC、过期 token 或权限不足的请求只能得到 fnOS 的真实
+失败，不会得到任何伪造响应。
 
 ## 2. 架构
 
@@ -28,7 +34,8 @@
                                    ├─ HTTP 静态资源/上传：原样转发
                                    └─ WebSocket JSON-RPC：
                                         ├─ 解析 reqid / req（不参与签名）
-                                        ├─ Provider 立即合成只读响应
+                                        ├─ 转发请求并等待上游认证判定
+                                        ├─ 上游接受后释放 Provider 的只读合成数据
                                         └─ 或改写 fnOS 的真实响应
                                    │
                                    └──> fnOS HTTP (127.0.0.1:5666)
@@ -48,16 +55,45 @@
 - 不打开 `/dev/*` 块设备，不执行 `mount`、LVM、device-mapper、`mkfs`；
 - 不修改 SELinux 策略、不执行 `setenforce`、不使用 `label=disable`；
 - 不伪造登录、许可证或授权状态；登录仍由 fnOS 完成；
+- 合成数据只对“上游刚刚接受过同一请求”的连接释放，且只包含只读元数据；
+- 按每个 WebSocket 连接维护认证/身份状态，不跨连接共享；
 - WebSocket 握手只接受来自桥自身 endpoint，或与请求 `Host` 头同源的浏览器
   请求（经宿主发布端口访问时）；其他 Origin 直接返回 `403`，避免跨站
   WebSocket 劫持；
 - WebSocket 握手会移除 `Sec-WebSocket-Extensions`，避免压缩帧影响改写。
 
+### 2.1 认证与授权状态
+
+每个连接有独立的 `ConnectionAuth`：
+
+- `authenticated`：只有 fnOS 明确返回成功的登录响应才置位；
+- `uid` / `admin`：从登录响应和后续 `user.info`/`user.isAdmin` 的可见字段
+  学习，作为 `stor.getUserStorage` 的授权主体。fnOS 会把主体放在顶层
+  `userInfo`、`data.userInfo` 或 `data` 中，桥对这几个包装做有界扫描；
+- `login_pending`：观察到加密登录请求后置位；收到**加密登录响应**后才判定
+  成功或失败。
+
+加密登录请求没有外层 `reqid`，其内层请求被加密。桥把“reqid 未知且带有
+`aes`/token/登录方法名”的成功响应当作登录 verdict；已知 reqid 的并发成功
+响应永远不会被误判为登录。登录失败、上游认证错误（errno `4224`/`65534`）
+和 `user.logout` 都会立即清空认证与身份状态。桥没有“最近 600 秒登录过就
+继续信任”的时间窗口。
+
+`stor.getUserStorage` 只返回当前主体有权限的卷：
+
+- `admin`：返回全部配置卷；
+- 普通用户：只返回 `/volN/<uid>` 存在且目录 `st_uid == uid` 的卷；
+- 主体未知：不合成，原样返回上游响应。
+
+管理视图方法（`stor.listStor`、`stor.state`、`stor.state2`、`stor.general`、
+`stor.getStorGeneral`）只对管理员合成；普通用户请求会继续走上游，由 fnOS
+自身执行授权。
+
 ## 3. 内置 Provider
 
 ### network
 
-立即回答：
+延迟合成（上游接受后回答）：
 
 - `appcgi.network.net.list` → `data.net.ifs`，至少包含一个有线接口；
 - `appcgi.network.net.detect` → `data.ifs`。
@@ -67,7 +103,8 @@
 
 ### sysinfo
 
-立即回答：
+延迟合成。以下方法在容器内通常因缺少 trim/保留分区硬件而失败，因此上游
+返回非认证失败时也会释放合成数据（见 `SYNTHESIZE_ON_FAILURE`）：
 
 - `appcgi.sysinfo.getNetInfo`；
 - `appcgi.sysinfo.getTrimDisk`；
@@ -81,7 +118,7 @@
 
 ### storage（默认启用；`--no-virtual-volume` 关闭）
 
-立即回答：
+延迟合成（仅上游 `result = succ` 后回答；非认证失败原样转发）：
 
 - `stor.listStor`：按 fnOS 的 observable 习惯发送两条消息，第一条含初始列表，
   第二条含更新列表；
@@ -95,6 +132,9 @@
 
 - `stor.getUserStorage`：补充 `stor` 数组；
 - `stor.calcSpace`：补充 `storTotal`、`fssizeStor`、`frsizeStor`、`SSD` 等字段。
+  容器内没有 fnOS 系统盘，原生后端返回的 `fssizeSys`/`frsizeSys` 为 0；
+  桥用根文件系统的真实 `statvfs` 填充这两个值，避免应用中心把安装位置显示为
+  `0 B`。数据卷容量始终来自各卷的 `statvfs`，不会使用固定常量。
 
 这两个改写只处理上游 `result = succ` 的响应；会话过期、权限不足等上游错误会
 原样保留，桥不会把失败伪装成可用存储。
@@ -251,6 +291,34 @@ tcontext=...container_file_t:s0:c359,c462
 - 桌面状态栏存储卡片显示 `存储空间1  0 B / 8 GB`，不再显示“已移除”；
 - `stor.general` 的真实 `removed: 1` 条目被替换为 `removed: 0`。
 
+### 5.3 2026-12-10 认证与合成边界验证
+
+- 离线测试 `python3 -m unittest discover -s tests`：**136 tests OK
+  (skipped=5)**；跳过的 5 项是 `FNOS_URL`/`FNOS_USER`/`FNOS_PASSWORD`
+  驱动的真实登录/上传测试。
+- 新增 `PumpTests` 与 `DeferredSynthesisTests`，用脚本化上游验证：
+  - 上游 `succ` 后才释放合成回复；
+  - 错误签名/过期会话（errno `4224`/`65534`）只转发真实失败，绝不合成，
+    即使是 trim 等“容器内预期失败”的方法；
+  - 无 `result` 的 observable 帧不会触发合成，必须等待携带 verdict 的帧；
+  - 客户端泵只转发请求并登记延迟合成，不再立即写回响应。
+- 在 `fnos-vsys` 重新部署桥与两个 shim 后：
+  - `fnos-storage-simulation.service` 为 `active`，宿主
+    `http://127.0.0.1:15668/` 返回 `200`；
+  - 容器内 `proxy.py` 包含 `synthetic_release_verdict`，服务重启后加载新代码。
+- `fnos-voltest` 与 `fnos-vsys` 的桥都改为读取 `volumes.json` 后，直接用容器内
+  Provider 验证：
+  - `listStor`/`getUserStorage`：`fssize=745236279296`（约 694 GiB）、
+    `readOnly=0`、`tagStatus=mounted`；
+  - `calcSpace`：`fssizeSys=frsizeStor=745236279296`，不再是 0；
+  - `userInfo` 包装的身份学习得到 `uid=1000, admin=True`。
+- `fnos-voltest`（宿主 5666 入口）已从旧的 `--volume-size 8589934592` 改为
+  `--volumes-file .../volumes.json` 并重启，桥返回 200。
+
+**未验证（BLOCKED）**：没有 fnOS 真实账户凭据，无法完成浏览器登录后的
+文件管理器/应用中心端到端验证；真实上游的登录响应字段仍需在人工授权环境
+中确认。
+
 ## 6. 扩展新 Provider
 
 Provider 只需实现三个可选入口：
@@ -266,20 +334,25 @@ class MyProvider(Provider):
         # 仅只读方法允许立即合成并跳过上游
         return ("appcgi.example.read",)
 
-    def immediate(self, method, request, state):
+    def immediate(self, method, request, state, context=None):
+        # context: {"uid": int|None, "admin": bool|None, "authenticated": bool}
         if method == "appcgi.example.read":
             return [_data_response(request, method, {"ok": True})]
         return None
 
-    def transform(self, method, request, response, state):
+    def transform(self, method, request, response, state, context=None):
         # 改写真实响应；返回 None 表示保持不变
         return response
 ```
 
 在 `default_providers(state)` 中注册即可。注意：
 
-- `immediate` 会阻止请求到达 fnOS，只能用于无副作用的只读方法；
+- `immediate` 返回的回复不会立即发出：桥先转发请求，只有上游成功（或
+  provider 声明的“容器内预期失败”）后才释放；provider 不能绕过这一步；
+- 不要为未知主体合成数据。`context` 中的 `uid`/`admin` 可能为 `None`，此时
+  应返回 `None`，让请求走上游，由 fnOS 执行授权；
 - 需要保留 fnOS 原有字段时，在 `transform` 中复制并补充，不要整包替换；
+- 上游 `result = fail` 的响应必须先原样保留，再决定是否补充字段；
 - 新 Provider 应继续遵守第 2 节的安全约束。
 
 ## 7. 回滚

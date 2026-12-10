@@ -17,7 +17,12 @@
   `stor.general` 合成与 SELinux/MCS 标签冲突排查；
 - 默认关闭的卷语义兼容层 `volume_semantics`：`src/compat/volume_semantics.c`
   在标准内核上恢复 fnOS 回收站 magic 与 POSIX ACL mask，`start`/`restart`
-  可自动注入 `trim_main.service`；
+  自动注入 `trim_main`、`trim_upload`、`finder_service`、
+  `filestor_service` 四个服务；
+- 默认关闭的权限兼容层 `perm_access`：严格 POSIX ACL（解析失败返回 `EIO`，
+  不回退 mode 位）、祖先目录搜索权限、符号链接/TOCTOU 固定、只读文件系统
+  `EROFS`、日志控制字符转义与 `0600` 权限；内置
+  `-DFNOS_PERM_SELFTEST` 内核差分测试；
 - `fnos-container compat build/install/status/uninstall` 子命令与
   [docs/volume-semantics.md](docs/volume-semantics.md)；
 - 应用中心 REST 客户端 `fnos_client.AppCenterClient`：列表、下载、安装、
@@ -32,6 +37,24 @@
 
 ### 修复
 
+- 兼容桥的合成响应改为**延迟释放**：请求先经上游认证判定，只有 fnOS 接受
+  同一请求后才下发只读合成数据；错误 HMAC、过期会话（`4224`/`65534`）和
+  上游未知失败原样返回，不再因“此前登录成功”而接受错误签名；
+- 移除登录后的 600 秒信任窗口；每个连接独立维护认证/`uid`/`admin` 状态，
+  登录 verdict 必须来自加密登录响应（未知 `reqid` 且带 `aes`/token/登录
+  方法名），已知 `reqid` 的并发成功不会被误判为登录；`user.logout` 与上游
+  认证失败立即清空状态；
+- `stor.getUserStorage` 按主体授权：管理员返回全部配置卷，普通用户只返回
+  `/volN/<uid>` 存在且目录属主匹配的卷，未知主体不合成；管理视图
+  （`stor.listStor` 等）只对管理员合成，普通用户请求继续走上游；
+- 上游 `result = fail` 的存储数组不再被合成结果覆盖；
+- 桥的身份学习支持顶层 `userInfo`、`data.userInfo` 与 `user.isAdmin`
+  响应，修复已登录用户因 `uid`/`admin` 未识别而无法获得授权卷的问题；
+- `stor.calcSpace` 的系统分区容量不再固定为 0：容器根文件系统真实
+  `statvfs` 会填充 `fssizeSys`/`frsizeSys`，应用中心安装位置不再显示 0 B；
+- 卷语义 shim 的路径改为从 `/` 经 `O_NOFOLLOW` 逐级固定，校验配置卷
+  （`volumes.json`）与 `/proc/self/mountinfo`；`syscall` 可变参数按真实
+  arity 读取，修复未定义行为；purge 深度上限 128；
 - 默认启用元数据模拟后，绑定挂载的 `/vol1` 不再被存储页标记为“已移除”，
   条目不再携带 `state` 字段；系统设置不再因 `appcgi.network.net.list`
   缺少 `data.net.ifs` 报“网络异常”；
@@ -41,6 +64,16 @@
   避免“服务 active 但模拟未生效”的误判；
 - fnOS 原生 ACL 写入（“给自己赋权限”）不再因缺少 `ACL_MASK` 返回
   `EINVAL`；shim 只补齐标准内核要求的 mask，权限仍由内核强制执行；
+- 修复应用设置“路径无法访问”的根因：权限 shim 覆盖范围从一个服务扩展到
+  全部链接 `libnperm.so`/`libnfile.so`/`libtrimacl.so` 的原生服务（含
+  `sysinfo_service`、`trim_app_center`、`trim_open_gateway`、
+  `share_service`、`dlcenter`、`multiple-downloads`、`backup_service`、
+  `sysrestore`、`imagesrv`、`trim_sharelink`、`eventlogger`），并把两个
+  shim 写入容器内 `/etc/ld.so.preload`，覆盖会清空环境变量的应用子进程；
+  安装器会跳过不存在的单元，且不会启动未运行的一次性单元；
+- 主体组列表改为优先用容器 NSS 的 `getgrouplist()` 解析；不再把
+  `trim_get_perm` 里 `ngroups = flags & 0x80` 和可能为缓存节点指针的
+  groups 槽位当作真实组数组，避免越界读取导致的权限放宽；
 - 回收站移动使用 `renameat2(RENAME_NOREPLACE)`，无法安全移入时保留源文件，
   不回退到可能覆盖旧条目的普通 `renameat`。
 
@@ -68,6 +101,34 @@
 - 同一环境实测回收站 `trash`/`list`/`restore`/`clear`、永久删除与同名冲突；
   `setAcl2` 从 `errno 22` 变为成功，并通过“拒绝 → 授予 ACL 后可读 → 撤销后
   再次拒绝”的内核级强制验证。测试见 `tests/test_compat_shim.py`。
+- 2026-12-10 离线测试 **144 tests OK（skipped=5）**；跳过项为需要
+  `FNOS_URL`/`FNOS_USER`/`FNOS_PASSWORD` 的真实登录/上传测试。
+- 2026-12-10 在 `fnos-voltest`、`fnos-vsys` 部署扩展后的 shim 覆盖：
+  15 个目标单元全部 `active` 且主进程加载 `perm_access.so`；扫描映射
+  `libnperm`/`libnfile`/`libtrimacl` 的进程，结果分别为
+  `shim=22/noshim=0` 与 `shim=18/noshim=0`。两个容器内
+  `/etc/ld.so.preload` 均按顺序包含 `perm_access.so`、
+  `volume_semantics.so`。
+- 用 `libnperm` 直接探针在容器内验证 `/vol1/1000/test`：
+  `uid=993`（`trim.music`）与 `uid=1000` 的 `trim_access(R_OK/W_OK)` 均为 0，
+  `trim_get_perm` 均返回 `0x7`；该目录的 POSIX ACL 含
+  `user:trim.music:rwx`。
+- 应用中心 `error.log` 中“`trim access stat error ... bad file number`”最后
+  一次出现在 10:37（`sysinfo_service` 重启于 10:47 之前）；重启后没有再出现
+  新记录。`trim_open_gateway` 的 `trim.file.getSharedAccessibleFolders`
+  自 10:23 起已经返回 200。
+- 2026-12-10 在 `fnos-vsys` 重新部署两个 shim 与桥后，四个文件服务均
+  `active` 且主进程同时加载 `perm_access.so`、`volume_semantics.so`；
+  `/run/fnos-perm-access.log` 与 `/run/fnos-volume-semantics.log` 均为
+  `0600`；宿主 `http://127.0.0.1:15668/` 返回 `200`。
+- 权限 shim 内核差分测试在容器内通过：
+  `differential: 24/24 cases compared (acl=1, gacl=1)`；magic 实盘测试的
+  trash/purge 成功，非法路径被拒绝。
+- **BLOCKED**：没有真实 fnOS 登录凭据，浏览器登录后的文件管理器、应用中心
+  与共享协议端到端验证未完成。
+- **BLOCKED（安全约束）**：`trim_file_monitor` 依赖 `fanotify_init`，在无
+  `CAP_SYS_ADMIN` 的容器中返回 `EPERM` 并 abort；保持该单元 `disabled`，
+  不通过提权绕过。相册的实时文件事件因此不可用，退化为周期性扫描。
 
 ## [0.1.0] - 2026-12-09
 

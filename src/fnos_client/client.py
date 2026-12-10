@@ -38,6 +38,11 @@ from .crypto import (
     rsa_encrypt,
     sign_payload,
 )
+
+# fnOS encrypts the login response ``secret`` with the same AES key/IV that
+# encrypted the login request.  The plaintext is the raw HMAC key; the web
+# client stores ``base64(plaintext)`` as ``fnos-Secret`` and HMACs with
+# ``base64_decode(secret)``.
 from .ws import WebSocket, WebSocketError
 
 DEFAULT_TIMEOUT = 30.0
@@ -346,14 +351,20 @@ class FnOSClient:
         secret = decrypted.get("secret")
         if not isinstance(secret, str) or not secret:
             raise LoginError("login response did not include a secret", decrypted)
-        # The server returns the HMAC secret AES-encrypted with the same
-        # one-time key/IV as the login envelope.  The plaintext is the raw
-        # HMAC key (not text); the browser stores its base64 spelling.
+        # Current fnOS builds return the HMAC key AES-encrypted with the
+        # login envelope key/IV; the browser decrypts it and re-encodes the
+        # raw bytes as base64 for ``fnos-Secret``.  Older builds return the
+        # base64 key directly, so fall back when decryption does not apply.
         try:
-            secret_bytes = aes_cbc_decrypt(key_bytes, iv, b64decode(secret))
-        except CryptoError as exc:
-            raise LoginError(f"could not decrypt login secret: {exc}", decrypted) from exc
-        self.secret = b64encode(secret_bytes)
+            secret = b64encode(aes_cbc_decrypt(key_bytes, iv, b64decode(secret)))
+        except (CryptoError, ValueError):
+            pass
+        try:
+            secret_bytes = b64decode(secret)
+        except Exception as exc:  # binascii.Error and friends
+            raise LoginError(f"login secret is not valid base64: {exc}", decrypted) from exc
+        self.secret = secret
+        self.secret_bytes = secret_bytes
         self.token = decrypted.get("token") or ""
         return LoginResult(
             user=decrypted.get("user") or user,

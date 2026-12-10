@@ -22,7 +22,7 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("/usr/trim/var", targets)
         self.assertIn("/usr/trim/logs", targets)
         self.assertIn("/usr/local/apps", targets)
-        self.assertTrue(all(relabel for _, _, relabel in specs))
+        self.assertTrue(all(options == "Z" for _, _, options in specs))
 
     def test_persist_apps_can_be_disabled(self):
         cfg = Config(data_dir="/tmp/fnos-test", persist_apps=False)
@@ -33,12 +33,74 @@ class ConfigTests(unittest.TestCase):
         cfg = Config(data_dir="/tmp/fnos-test",
                      media_mounts=["/srv/media:/vol01"])
         specs = cfg.volume_specs()
-        self.assertIn(("/srv/media", "/vol01", True), specs)
+        self.assertIn(("/srv/media", "/vol01", "Z"), specs)
 
     def test_invalid_media_mount(self):
         cfg = Config(data_dir="/tmp/fnos-test", media_mounts=["/srv/media"])
         with self.assertRaises(ValueError):
             cfg.volume_specs()
+
+    def test_directory_volume_real_options(self):
+        cfg = Config(data_dir="/tmp/fnos-test", volumes=[
+            {"host_path": "/srv/vol1", "mount": "/vol1",
+             "relabel": "private", "read_only": False},
+            {"host_path": "/srv/vol2", "mount": "/vol2",
+             "relabel": "none", "read_only": True, "disk_type": "hdd"},
+        ])
+        specs = cfg.volume_specs()
+        self.assertIn(("/srv/vol1", "/vol1", "Z"), specs)
+        self.assertIn(("/srv/vol2", "/vol2", "ro"), specs)
+        volumes = {item["mount"]: item for item in cfg.bridge_volumes()}
+        self.assertEqual(volumes["/vol1"]["id"], 1)
+        self.assertFalse(volumes["/vol1"]["readOnly"])
+        self.assertTrue(volumes["/vol2"]["readOnly"])
+        self.assertEqual(volumes["/vol2"]["diskType"], "hdd")
+        self.assertNotIn("host_path", volumes["/vol1"])
+
+    def test_directory_volume_requires_explicit_mount(self):
+        cfg = Config(data_dir="/tmp/fnos-test", volumes=[
+            {"host_path": "/srv/vol1"},
+        ])
+        with self.assertRaises(ValueError):
+            cfg.volume_mounts()
+
+    def test_directory_volume_rejects_duplicates_and_reserved_paths(self):
+        cfg = Config(data_dir="/tmp/fnos-test", volumes=[
+            {"host_path": "/srv/a", "mount": "/vol1"},
+            {"host_path": "/srv/b", "mount": "/vol1"},
+        ])
+        with self.assertRaises(ValueError):
+            cfg.volume_mounts()
+        reserved = Config(data_dir="/tmp/fnos-test", volumes=[
+            {"host_path": "/srv/a", "mount": "/usr/trim/etc"},
+        ])
+        with self.assertRaises(ValueError):
+            reserved.volume_mounts()
+
+    def test_directory_volume_uuid_is_stable(self):
+        cfg = Config(data_dir="/tmp/fnos-test", volumes=[
+            {"host_path": "/srv/a", "mount": "/vol1"},
+        ])
+        first = cfg.bridge_volumes()[0]["uuid"]
+        second = cfg.bridge_volumes()[0]["uuid"]
+        self.assertEqual(first, second)
+        explicit = Config(data_dir="/tmp/fnos-test", volumes=[
+            {"host_path": "/srv/a", "mount": "/vol1",
+             "uuid": "11111111-2222-3333-4444-555555555555"},
+        ])
+        self.assertEqual(
+            explicit.bridge_volumes()[0]["uuid"],
+            "11111111-2222-3333-4444-555555555555",
+        )
+
+    def test_legacy_media_vol_becomes_directory_volume(self):
+        cfg = Config(data_dir="/tmp/fnos-test",
+                     media_mounts=["/srv/media:/vol2"])
+        volumes = cfg.bridge_volumes()
+        self.assertEqual(len(volumes), 1)
+        self.assertEqual(volumes[0]["mount"], "/vol2")
+        self.assertEqual(volumes[0]["id"], 2)
+        self.assertIn(("/srv/media", "/vol2", "Z"), cfg.volume_specs())
 
     def test_storage_simulation_defaults_on(self):
         cfg = Config(data_dir="/tmp/fnos-test")
@@ -127,17 +189,31 @@ class RuntimeArgsTests(unittest.TestCase):
         self.assertIn("SYS_ADMIN", args)
         self.assertNotIn("--privileged", args)
 
-    def test_systemd_and_core_limit(self):
+    def test_podman_systemd_and_core_limit(self):
         args = build_run_args(self._spec())
         self.assertIn("--systemd=always", args)
         self.assertIn("core=0:0", args)
 
+    def test_docker_does_not_receive_podman_systemd_flag(self):
+        spec = self._spec()
+        spec.runtime = "docker"
+        args = build_run_args(spec)
+        self.assertNotIn("--systemd=always", args)
+        self.assertIn("--stop-signal", args)
+        self.assertIn("SIGRTMIN+3", args)
+
     def test_ports_and_volumes(self):
-        spec = self._spec(volumes=[("/data/etc", "/usr/trim/etc", True)])
+        spec = self._spec(volumes=[("/data/etc", "/usr/trim/etc", "Z")])
         args = build_run_args(spec)
         self.assertIn("5666:5666", args)
         self.assertIn("5667:5667", args)
         self.assertIn("/data/etc:/usr/trim/etc:Z", args)
+
+    def test_read_only_volume_options(self):
+        spec = self._spec(volumes=[("/data/vol", "/vol1", "ro")])
+        args = build_run_args(spec)
+        self.assertIn("/data/vol:/vol1:ro", args)
+        self.assertNotIn(":Z", " ".join(args))
 
     def test_http_port_can_target_simulation_bridge(self):
         spec = self._spec()
@@ -149,6 +225,27 @@ class RuntimeArgsTests(unittest.TestCase):
     def test_environment(self):
         args = build_run_args(self._spec())
         self.assertIn("container=podman", args)
+
+    def test_seccomp_profile_is_opt_in_and_validated(self):
+        spec = self._spec()
+        spec.seccomp_profile = "/nonexistent/seccomp.json"
+        with self.assertRaises(ValueError):
+            build_run_args(spec)
+        self.assertFalse(any(
+            a.startswith("seccomp=") for a in build_run_args(self._spec())))
+
+    def test_seccomp_profile_is_passed_as_security_opt(self):
+        import tempfile
+        from pathlib import Path
+        tmp = Path(tempfile.mkdtemp()) / "seccomp.json"
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp.parent, ignore_errors=True))
+        tmp.write_text("{}")
+        spec = self._spec()
+        spec.seccomp_profile = str(tmp)
+        args = build_run_args(spec)
+        self.assertIn("--security-opt", args)
+        self.assertIn(f"seccomp={tmp}", args)
+        self.assertNotIn("--privileged", args)
 
 
 class ManifestTests(unittest.TestCase):

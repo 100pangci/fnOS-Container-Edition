@@ -1,0 +1,23 @@
+module fnos_io_uring 1.0;
+
+require {
+    type container_t;
+    type container_init_t;
+    type io_uring_t;
+    class anon_inode { create getattr map read write };
+}
+
+# fnOS' upload service (uploadsrv) links liburing.  Fedora's targeted policy
+# grants this same small set of anon_inode permissions to named, sssd, mpd and
+# other domains, but not to the domains Podman/Docker containers run in.  The
+# result is an AVC denial:
+#
+#   avc: denied { create } for comm="uploadsrv" anonclass=[io_uring]
+#       scontext=...:container_init_t:... tcontext=...:io_uring_t:...
+#
+# This module grants container domains exactly what the stock policy grants
+# to those services.  It does not disable SELinux, relax any other class, or
+# affect non-container domains.  Only install it if you accept containerized
+# processes using io_uring; otherwise leave it out and uploads stay disabled.
+allow container_t io_uring_t:anon_inode { create getattr map read write };
+allow container_init_t io_uring_t:anon_inode { create getattr map read write };
