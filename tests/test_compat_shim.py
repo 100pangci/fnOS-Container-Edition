@@ -74,7 +74,9 @@ class EnsureShimTests(unittest.TestCase):
              mock.patch.object(volume_compat, "wait_for_service", return_value=True), \
              mock.patch.object(volume_compat, "shim_status", return_value=status), \
              mock.patch.object(volume_compat, "install_shim") as installer:
-            info = volume_compat.ensure_shim("fnos-test")
+            info = volume_compat.ensure_shim(
+                "fnos-test", services=("trim_main.service",)
+            )
         installer.assert_not_called()
         self.assertEqual(info["action"], "already-loaded")
 
@@ -91,7 +93,9 @@ class EnsureShimTests(unittest.TestCase):
              mock.patch.object(volume_compat, "wait_for_service", return_value=True), \
              mock.patch.object(volume_compat, "shim_status", side_effect=[missing, loaded]), \
              mock.patch.object(volume_compat, "install_shim") as installer:
-            info = volume_compat.ensure_shim("fnos-test")
+            info = volume_compat.ensure_shim(
+                "fnos-test", services=("trim_main.service",)
+            )
         installer.assert_called_once()
         self.assertEqual(info["action"], "installed")
         self.assertTrue(info["loaded_in_process"])

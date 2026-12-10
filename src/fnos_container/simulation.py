@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import subprocess
 import time
+import uuid as uuidlib
 from pathlib import Path
 from typing import Optional
 
@@ -152,11 +153,28 @@ def validate_volumes(volumes: list) -> list:
         disk_type = volume.get("diskType", "auto")
         if disk_type not in ("auto", "ssd", "hdd"):
             raise ValueError(f"invalid diskType for {mount}: {disk_type!r}")
+        uuid_value = volume.get("uuid")
+        if uuid_value is None:
+            # Derive a stable identifier from the mount instead of writing
+            # null.  The bridge uses the same derivation, so the volume keeps
+            # its identity across container rebuilds and configuration
+            # migrations even before an explicit uuid is supplied.
+            uuid_value = str(
+                uuidlib.uuid5(uuidlib.NAMESPACE_URL,
+                              f"fnos-container:volume:{mount}")
+            )
+        else:
+            try:
+                uuid_value = str(uuidlib.UUID(str(uuid_value)))
+            except (ValueError, AttributeError) as exc:
+                raise ValueError(
+                    f"invalid volume uuid for {mount}: {uuid_value!r}"
+                ) from exc
         normalised.append({
             "mount": mount,
             "id": volume_id,
             "name": str(name),
-            "uuid": volume.get("uuid"),
+            "uuid": uuid_value,
             "readOnly": read_only,
             "diskType": disk_type,
         })

@@ -56,6 +56,20 @@ class VolumeValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_volumes([{"mount": "/vol1", "id": 1, "readOnly": "yes"}])
 
+    def test_missing_uuid_is_derived_and_stable(self):
+        first = validate_volumes([{"mount": "/vol1", "id": 1}])
+        second = validate_volumes([{"mount": "/vol1", "id": 1}])
+        self.assertIsInstance(first[0]["uuid"], str)
+        self.assertEqual(first[0]["uuid"], second[0]["uuid"])
+        # The bridge derives the same identifier from the mount.
+        from fnos_bridge.providers import VolumeView
+        view = VolumeView.from_dict({"mount": "/vol1", "id": 1})
+        self.assertEqual(view.uuid, first[0]["uuid"])
+
+    def test_invalid_uuid_is_rejected(self):
+        with self.assertRaises(ValueError):
+            validate_volumes([{"mount": "/vol1", "id": 1, "uuid": "not-a-uuid"}])
+
 
 if __name__ == "__main__":
     unittest.main()

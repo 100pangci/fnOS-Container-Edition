@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat as statlib
 import uuid as uuidlib
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Tuple
@@ -243,16 +244,21 @@ class Provider:
     def immediate_methods(self) -> Iterable[str]:
         return ()
 
-    def immediate(self, method: str, request: Dict, state: BridgeState) -> Optional[List[Dict]]:
-        """Return synthetic replies and suppress the upstream request.
+    def immediate(self, method: str, request: Dict, state: BridgeState,
+                  context: Optional[Dict] = None) -> Optional[List[Dict]]:
+        """Return synthetic replies for a read-only method.
 
-        Only use this for read-only methods.  Returning ``None`` lets the
-        request go upstream.
+        ``context`` carries the per-connection subject learned by the proxy:
+        ``uid`` (int or None), ``admin`` (bool or None) and ``authenticated``.
+        A provider must not invent data for an unknown subject.  Returning
+        ``None`` lets the request go upstream, where fnOS enforces its own
+        authorization.
         """
         return None
 
     def transform(
-        self, method: str, request: Dict, response: Dict, state: BridgeState
+        self, method: str, request: Dict, response: Dict, state: BridgeState,
+        context: Optional[Dict] = None,
     ) -> Optional[Dict]:
         """Rewrite a real upstream response, or return ``None`` to keep it."""
         return response
@@ -290,7 +296,7 @@ class NetworkProvider(Provider):
             "mtu": 1500,
         }
 
-    def immediate(self, method, request, state):
+    def immediate(self, method, request, state, context=None):
         iface = self._interface(state)
         if method == "appcgi.network.net.list":
             return [
@@ -304,7 +310,7 @@ class NetworkProvider(Provider):
             return [_data_response(request, method, {"ifs": iface})]
         return None
 
-    def transform(self, method, request, response, state):
+    def transform(self, method, request, response, state, context=None):
         # If the real backend answered successfully but omitted the shape the
         # settings page needs, complete it instead of replacing the response.
         if response.get("result") != "succ":
@@ -344,7 +350,7 @@ class SysinfoProvider(Provider):
     def _interface(self, state: BridgeState) -> Dict:
         return NetworkProvider()._interface(state)
 
-    def immediate(self, method, request, state):
+    def immediate(self, method, request, state, context=None):
         if method == "appcgi.sysinfo.getNetInfo":
             return [
                 _data_response(
@@ -364,7 +370,7 @@ class SysinfoProvider(Provider):
             return [_data_response(request, method, {})]
         return None
 
-    def transform(self, method, request, response, state):
+    def transform(self, method, request, response, state, context=None):
         if method != "appcgi.sysinfo.getHardwareInfo":
             return response
         if response.get("result") != "succ" or not isinstance(response.get("data"), dict):
@@ -445,17 +451,75 @@ class StorageProvider(Provider):
             "stor.getStorGeneral",
         )
 
-    def active(self, state: BridgeState) -> bool:
+    # Storage-management views are administrator-only in fnOS.  A normal user
+    # must not receive a synthesized system-wide volume list, even on an
+    # authenticated connection: the upstream is the authority and is still
+    # consulted (the bridge forwards the request when it will not synthesize).
+    ADMIN_METHODS = frozenset({
+        "stor.listStor",
+        "stor.state",
+        "stor.state2",
+        "stor.general",
+        "stor.getStorGeneral",
+        "stor.calcSpace",
+    })
+
+    @staticmethod
+    def _subject(context: Optional[Dict]) -> Tuple[Optional[int], bool]:
+        context = context or {}
+        uid = context.get("uid")
+        if not isinstance(uid, int) or isinstance(uid, bool) or uid < 0:
+            uid = None
+        return uid, context.get("admin") is True
+
+    def active(self, state: BridgeState, method: Optional[str] = None,
+               context: Optional[Dict] = None) -> bool:
         if not state.virtual_volume:
             return False
         try:
-            return bool(state.volume_specs())
+            if not state.volume_specs():
+                return False
         except ValueError:
             return False
+        uid, admin = self._subject(context)
+        if method in self.ADMIN_METHODS and not admin:
+            # Unknown or non-admin subject: let the real backend decide.
+            return False
+        if method == "stor.getUserStorage" and uid is None and not admin:
+            # Without a verified subject we cannot tell which user volumes the
+            # caller is authorized for, so do not invent any.
+            return False
+        return True
 
-    def _entries(self, state: BridgeState):
+    def _authorized_specs(self, state: BridgeState,
+                          context: Optional[Dict]):
+        """Volumes the subject is genuinely allowed to see.
+
+        Administrators see every configured volume.  A normal user sees only a
+        volume whose per-user directory ``/volN/<uid>`` exists and is owned by
+        that uid; this is the same on-disk authorization fnOS uses for the
+        user's home.  An unknown subject sees nothing.
+        """
+        uid, admin = self._subject(context)
+        specs = state.volume_specs()
+        if admin:
+            return list(specs)
+        if uid is None:
+            return []
+        authorized = []
+        for view in specs:
+            user_dir = f"{view.mount}/{uid}"
+            try:
+                st = os.stat(user_dir)
+            except OSError:
+                continue
+            if statlib.S_ISDIR(st.st_mode) and st.st_uid == uid:
+                authorized.append(view)
+        return authorized
+
+    def _entries(self, state: BridgeState, context: Optional[Dict] = None):
         entries = []
-        for view in state.volume_specs():
+        for view in self._authorized_specs(state, context):
             stats = volume_stats(view.mount)
             entries.append((view, stats))
         return entries
@@ -604,10 +668,10 @@ class StorageProvider(Provider):
             "USB": usb,
         }
 
-    def immediate(self, method, request, state):
-        if not self.active(state):
+    def immediate(self, method, request, state, context=None):
+        if not self.active(state, method, context):
             return None
-        entries = self._entries(state)
+        entries = self._entries(state, context)
         volumes = [self._volume(view, stats) for view, stats in entries]
         if method == "stor.listStor":
             # fnOS consumes this API as an observable and expects two
@@ -632,10 +696,16 @@ class StorageProvider(Provider):
             return [_ok(request, method, array=volumes)]
         return None
 
-    def transform(self, method, request, response, state):
-        if not self.active(state):
+    def transform(self, method, request, response, state, context=None):
+        if not self.active(state, method, context):
             return response
-        entries = self._entries(state)
+        # Never rewrite or complete an upstream failure.  The result check
+        # must happen before any array/state replacement: an expired session
+        # or a permission error can still carry those fields, and replacing
+        # them would hide the real failure.
+        if response.get("result") == "fail":
+            return response
+        entries = self._entries(state, context)
         volumes = [self._volume(view, stats) for view, stats in entries]
 
         # Observable notifications may not carry a "result" field.  Rewrite
@@ -657,11 +727,16 @@ class StorageProvider(Provider):
             ]
             return patched
 
-        # Never turn an upstream failure (expired session, permission error)
-        # into a successful storage view.  Only enrich successful responses.
+        # Only enrich successful responses from here on.
         if response.get("result") != "succ":
             return response
         if method == "stor.getUserStorage":
+            uid, admin = self._subject(context)
+            if not admin and uid is None:
+                # No verified subject: forward the upstream answer untouched.
+                return response
+            if not entries:
+                return response
             patched = dict(response)
             stor = [self._user_storage(view, stats) for view, stats in entries]
             patched["stor"] = stor
@@ -675,6 +750,17 @@ class StorageProvider(Provider):
             patched.update(space)
             patched.setdefault("fssizeSys", 0)
             patched.setdefault("frsizeSys", 0)
+            if not patched.get("fssizeSys") or not patched.get("frsizeSys"):
+                # The native backend reports 0 for the system partition inside
+                # the container (there is no fnOS system disk).  The root
+                # filesystem is real, so report its measured capacity instead
+                # of leaving an install dialog at "0 B".
+                sys_stats = volume_stats("/")
+                if sys_stats.get("ready"):
+                    if not patched.get("fssizeSys"):
+                        patched["fssizeSys"] = int(sys_stats.get("total") or 0)
+                    if not patched.get("frsizeSys"):
+                        patched["frsizeSys"] = int(sys_stats.get("free") or 0)
             # The UI renders this value through deviceInformation.ssd / .hdd
             # (and shows the raw literal "tips.unknown" for an empty string).
             # Report the media type measured from a ready volume's backing
@@ -733,18 +819,21 @@ class ProviderRegistry:
         return method in self._immediate
 
     def immediate(self, method: str, request: Dict, state: BridgeState,
-                  *, authorized: bool = True) -> Optional[List[Dict]]:
+                  *, authorized: bool = True,
+                  context: Optional[Dict] = None) -> Optional[List[Dict]]:
         provider = self._immediate.get(method)
         if provider is None:
             return None
         if provider.requires_auth and not authorized:
             return None
-        return provider.immediate(method, request, state)
+        return provider.immediate(method, request, state, context=context)
 
     def transform(
-        self, method: str, request: Dict, response: Dict, state: BridgeState
+        self, method: str, request: Dict, response: Dict, state: BridgeState,
+        *, context: Optional[Dict] = None,
     ) -> Optional[Dict]:
         provider = self._transform.get(method)
         if provider is None:
             return None
-        return provider.transform(method, request, response, state)
+        return provider.transform(method, request, response, state,
+                                  context=context)

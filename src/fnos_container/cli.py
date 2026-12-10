@@ -408,9 +408,10 @@ def _apply_volume_semantics(cfg, runtime: str, *, announce: bool = True) -> bool
         return True
     if announce:
         eprint(
-            "启用卷语义兼容（回收站/ACL/权限判定）：将向 trim_main.service 与"
-            " trim_upload.service 注入 shim 并重启这些服务，进行中的"
-            " Web/WebSocket 会话会短暂中断。"
+            "启用卷语义兼容（回收站/ACL/权限判定）：将向容器注入 shim，写入"
+            " /etc/ld.so.preload，并重启文件、应用中心、sysinfo、共享、备份等"
+            "已运行的 fnOS 服务（不启动未运行的服务，避免触发一次性任务）。"
+            "进行中的 Web/WebSocket 会话会短暂中断。"
         )
     try:
         info = ensure_shim(cfg.container_name, runtime=runtime)
@@ -419,7 +420,10 @@ def _apply_volume_semantics(cfg, runtime: str, *, announce: bool = True) -> bool
         eprint(f"错误：卷语义兼容安装失败：{exc}")
         return False
     if announce:
-        print(f"卷语义兼容: {info['action']} ({info['shim']})")
+        for service, entry in info["services"].items():
+            print(
+                f"卷语义兼容: {entry['action']} ({service}, {entry['shim']})"
+            )
         for service, entry in perm_info["services"].items():
             print(
                 f"权限兼容: {entry['action']} ({service}, {entry['shim']})"
@@ -756,12 +760,15 @@ def cmd_restart(args) -> int:
         try:
             info = uninstall_shim(cfg.container_name, runtime=runtime)
             perm_info = uninstall_perm_shim(cfg.container_name, runtime=runtime)
-            services = ", ".join(
+            volume_services = ", ".join(
+                entry["service"] for entry in info.get("services", [])
+            )
+            perm_services = ", ".join(
                 entry["service"] for entry in perm_info.get("services", [])
             )
             print(
-                f"卷语义兼容: 已停用 ({info.get('service')});"
-                f" 权限兼容: 已停用 ({services})"
+                f"卷语义兼容: 已停用 ({volume_services});"
+                f" 权限兼容: 已停用 ({perm_services})"
             )
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             eprint(f"警告：卸载卷语义兼容层失败：{exc}")
@@ -1150,7 +1157,7 @@ def cmd_compat_uninstall(args) -> int:
         info = uninstall_shim(
             args.container,
             runtime=args.runtime,
-            service=args.service,
+            services=(args.service,),
             restart=not args.no_restart,
             remove_shim=args.remove_shim,
         )

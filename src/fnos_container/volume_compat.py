@@ -21,14 +21,28 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
 
 from .runtime import RuntimeError_ as RuntimeError
 from .runtime import container_state, detect_runtime, run
 
 SHIM_NAME = "volume_semantics.so"
 SHIM_DIR = "/usr/local/lib/fnos-container"
-DEFAULT_SERVICE = "trim_main.service"
+# Services that link libnperm.so or call the trimfs magic syscalls.  Verified
+# with readelf on fnOS 1.2.1000:
+#   trim            -> loads filemanager.hdl (faccessat/unlinkat/syscall)
+#   uploadsrv       -> libnperm.so + direct syscall()
+#   finder_service  -> libnperm.so + direct syscall()
+#   filestor_service-> libnperm.so + direct syscall()
+# Injecting only the two Web services left finder/filestor answering permission
+# checks against the stock kernel (EBADF) and skipping trash semantics.
+DEFAULT_SERVICES = (
+    "trim_main.service",
+    "trim_upload.service",
+    "finder_service.service",
+    "filestor_service.service",
+)
+DEFAULT_SERVICE = DEFAULT_SERVICES[0]
 SERVICE_RE = re.compile(r"^[A-Za-z0-9_.@-]+\.service$")
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -189,15 +203,30 @@ def uninstall_shim(
     container: str,
     *,
     runtime: Optional[str] = None,
-    service: str = DEFAULT_SERVICE,
+    services: Optional[Iterable[str]] = None,
+    service: Optional[str] = None,
     restart: bool = True,
     remove_shim: bool = False,
 ) -> dict:
-    service = _validate_service(service)
+    if service is not None:
+        target_services = (service,)
+    elif services is not None:
+        target_services = tuple(services)
+    else:
+        target_services = DEFAULT_SERVICES
     runtime = detect_runtime(runtime)
     _require_container(runtime, container)
-    dropin = f"/etc/systemd/system/{service}.d/50-fnos-volume-semantics.conf"
-    run([runtime, "exec", container, "sh", "-c", f"rm -f {dropin}; systemctl daemon-reload"])
+    removed = []
+    for svc in target_services:
+        svc = _validate_service(svc)
+        dropin = f"/etc/systemd/system/{svc}.d/50-fnos-volume-semantics.conf"
+        run(
+            [runtime, "exec", container, "sh", "-c",
+             f"rm -f {dropin}; systemctl daemon-reload"]
+        )
+        if restart:
+            run([runtime, "exec", container, "systemctl", "restart", svc])
+        removed.append({"service": svc, "dropin": dropin})
     if remove_shim:
         run(
             [
@@ -211,13 +240,10 @@ def uninstall_shim(
             ],
             check=False,
         )
-    if restart:
-        run([runtime, "exec", container, "systemctl", "restart", service])
     return {
         "runtime": runtime,
         "container": container,
-        "service": service,
-        "dropin": dropin,
+        "services": removed,
         "restarted": restart,
     }
 
@@ -307,46 +333,64 @@ def ensure_shim(
     container: str,
     *,
     runtime: Optional[str] = None,
-    service: str = DEFAULT_SERVICE,
+    services: Optional[Iterable[str]] = None,
+    service: Optional[str] = None,
     cc: Optional[str] = None,
     timeout: float = 180.0,
 ) -> dict:
-    """Make the shim active for ``service``, installing it only if needed.
+    """Make the shim active for every target service, installing if needed.
 
     Safe to call on every start: when the drop-in, the shared object and the
     running process already match, nothing is copied and no service restarts.
-    The container must already be running; this waits for the unit to come up
+    The container must already be running; this waits for each unit to come up
     so it does not race the container's systemd boot.
     """
-    service = _validate_service(service)
+    if service is not None:
+        target_services = (service,)
+    elif services is not None:
+        target_services = tuple(services)
+    else:
+        target_services = DEFAULT_SERVICES
     runtime = detect_runtime(runtime)
     _require_container(runtime, container)
-    if not wait_for_service(
-        container, runtime=runtime, service=service, timeout=timeout
-    ):
-        raise RuntimeError(
-            f"{service} did not become active within {timeout:.0f}s; "
-            "the shim was not installed"
-        )
-
-    status = shim_status(container, runtime=runtime, service=service)
-    if (
-        status.get("shim_installed")
-        and status.get("dropin_installed")
-        and status.get("loaded_in_process")
-        and status.get("up_to_date") is not False
-    ):
-        return {**status, "action": "already-loaded"}
-
-    install_shim(container, runtime=runtime, service=service, restart=True, cc=cc)
-    if not wait_for_service(
-        container, runtime=runtime, service=service, timeout=timeout
-    ):
-        raise RuntimeError(f"{service} did not return to active after the restart")
-    status = shim_status(container, runtime=runtime, service=service)
-    if not status.get("loaded_in_process"):
-        raise RuntimeError(
-            "shim was installed but is not loaded in the running process; "
-            "check `systemctl status trim_main` inside the container"
-        )
-    return {**status, "action": "installed"}
+    results = {}
+    for svc in target_services:
+        svc = _validate_service(svc)
+        if not wait_for_service(
+            container, runtime=runtime, service=svc, timeout=timeout
+        ):
+            raise RuntimeError(
+                f"{svc} did not become active within {timeout:.0f}s; "
+                "the shim was not installed"
+            )
+        status = shim_status(container, runtime=runtime, service=svc)
+        if (
+            status.get("shim_installed")
+            and status.get("dropin_installed")
+            and status.get("loaded_in_process")
+            and status.get("up_to_date") is not False
+        ):
+            results[svc] = {**status, "action": "already-loaded"}
+            continue
+        install_shim(container, runtime=runtime, service=svc, restart=True, cc=cc)
+        if not wait_for_service(
+            container, runtime=runtime, service=svc, timeout=timeout
+        ):
+            raise RuntimeError(f"{svc} did not return to active after the restart")
+        status = shim_status(container, runtime=runtime, service=svc)
+        if not status.get("loaded_in_process"):
+            raise RuntimeError(
+                "shim was installed but is not loaded in the running process of "
+                f"{svc}; check `systemctl status {svc}` inside the container"
+            )
+        results[svc] = {**status, "action": "installed"}
+    actions = {entry["action"] for entry in results.values()}
+    return {
+        "container": container,
+        "services": results,
+        "loaded_in_process": all(
+            entry.get("loaded_in_process") for entry in results.values()
+        ),
+        "action": "already-loaded" if actions == {"already-loaded"} else "installed",
+        "shim": f"{SHIM_DIR}/{SHIM_NAME}",
+    }

@@ -230,11 +230,16 @@ PYTHONPATH=src python3 -m fnos_client \
 - `media_mounts` 用于把宿主目录 bind mount 到容器路径，例如
   `"/srv/media:/vol01"`。当前阶段这只是一个显式挂载点，fnOS 的卷注册流程尚未完成。
 - `volume_semantics` 默认为 false。设为 true 时，`start`/`restart` 会向容器内的
-  `trim_main.service` 注入 `volume_semantics.so`，并向该服务及
-  `trim_upload.service` 注入 `perm_access.so`（相应服务短暂重启），在普通 Linux
-  内核上恢复回收站 magic、POSIX ACL mask 修复与 trimfs magic `faccessat`
-  权限判定；不涉及宿主挂载、块设备或 SELinux。权限 shim 做真实 POSIX/ACL
-  判定，不会无条件放行。细节、验证与限制见
+  `trim_main.service`、`trim_upload.service`、`finder_service.service`、
+  `filestor_service.service` 注入 `volume_semantics.so` 与 `perm_access.so`
+  （只重启原本运行中的服务），并把两个 shim 写入容器内
+  `/etc/ld.so.preload`，覆盖 `sysinfo_service`、`trim_app_center`、共享/备份
+  服务以及应用中心拉起、会清空环境变量的子应用。在普通 Linux 内核上恢复
+  回收站 magic、POSIX ACL mask 修复与 trimfs magic `faccessat` 权限判定；
+  不涉及宿主挂载、块设备或 SELinux。未运行的一次性单元只写 drop-in，不会被
+  当作副作用启动。
+  权限 shim 做真实 POSIX/ACL 判定（祖先目录搜索权限、严格 ACL、符号链接
+  `NOFOLLOW`），不会无条件放行。细节、验证与限制见
   [docs/volume-semantics.md](docs/volume-semantics.md) 与
   [docs/perm-access.md](docs/perm-access.md)。
 - `selinux_relabel` 为 true 时，数据卷会追加 `:Z` 标签。若宿主目录需要与宿主其他

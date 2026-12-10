@@ -68,6 +68,17 @@
 #define LOG_LIMIT 4000
 #define MAX_ACL_BLOB (64 * 1024)
 #define TRASH_SUFFIX_MAX 10000
+/* Volume policy written by the container installer.  When present it is the
+ * authoritative list of directory volumes; a path below an unlisted /volN is
+ * refused instead of being written into the container's writable layer. */
+#define VOLUME_CONFIG "/usr/local/lib/fnos-container/volumes.json"
+#define MAX_PURGE_DEPTH 128
+/* The trash/purge syscalls need only three arguments; reading all six
+ * varargs unconditionally is undefined behaviour for every other syscall.
+ * Table the arities of the calls fnOS is known to issue and forward only
+ * that many arguments.  An unknown syscall falls back to six, which is the
+ * historical behaviour. */
+#define MAX_SYSCALL_ARGS 6
 
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
 static int log_fd = -1;
@@ -101,7 +112,10 @@ static void compat_init(void)
     real_setxattr = (setxattr_fn)dlsym(RTLD_NEXT, "setxattr");
     real_lsetxattr = (lsetxattr_fn)dlsym(RTLD_NEXT, "lsetxattr");
     real_fsetxattr = (fsetxattr_fn)dlsym(RTLD_NEXT, "fsetxattr");
-    log_fd = open(COMPAT_LOG, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    log_fd = open(COMPAT_LOG, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (log_fd >= 0) {
+        (void)fchmod(log_fd, 0600);
+    }
 }
 
 static void compat_log(const char *fmt, ...)
@@ -139,8 +153,10 @@ static void compat_log(const char *fmt, ...)
 
 struct vol_path {
     char base[48];          /* "/volNN/UID" */
+    char volume[16];        /* "/volNN" */
     char trashdir[PATH_MAX];
     const char *rel;        /* path below "/volNN/UID/" */
+    unsigned vol;
     uid_t uid;
 };
 
@@ -230,6 +246,10 @@ static int parse_volume_path(const char *path, struct vol_path *out)
         }
         component = slash + 1;
     }
+    if (snprintf(out->volume, sizeof(out->volume), "/vol%u", vol) >=
+        (int)sizeof(out->volume)) {
+        return -1;
+    }
     if (snprintf(out->base, sizeof(out->base), "/vol%u/%u", vol, uid) >= (int)sizeof(out->base)) {
         return -1;
     }
@@ -238,6 +258,7 @@ static int parse_volume_path(const char *path, struct vol_path *out)
         return -1;
     }
     out->rel = rel;
+    out->vol = vol;
     out->uid = (uid_t)uid;
     return 0;
 }
@@ -312,9 +333,18 @@ static int acl_fix_mask(const void *in, size_t len, void *out, size_t cap, size_
         const unsigned char *e = entries + i * 8;
         uint16_t tag = le16(e);
         uint16_t perm = le16(e + 2);
+        if ((perm & ~(uint16_t)7) != 0) {
+            return -1; /* undefined permission bits: let the kernel decide */
+        }
         switch (tag) {
         case ACL_USER:
         case ACL_GROUP:
+            if (has_mask) {
+                /* A named entry after the mask is not a canonical ACL; do not
+                 * try to "repair" ordering, pass the original to the kernel,
+                 * which rejects it with EINVAL. */
+                return -1;
+            }
             has_named = true;
             mask |= (unsigned)(perm & 7);
             break;
@@ -428,10 +458,180 @@ static int apply_fsetxattr(void *ctx, const char *name, const void *value, size_
 /* Trash + purge                                                             */
 /* ------------------------------------------------------------------------- */
 
-/* Open "/volN/UID" without following a symlink at any level. */
+/*
+ * Return 1 when ``mount`` (e.g. "/vol1") is an active mount point according
+ * to /proc/self/mountinfo, 0 when it is not, -1 when mountinfo is unreadable.
+ * A configured directory volume that lost its bind mount must not be written
+ * to: without this check the rename would land in the container's writable
+ * layer and the data would silently disappear at the next container rebuild.
+ */
+static int mount_point_present(const char *mount)
+{
+    int fd = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    char buf[65536];
+    ssize_t got = read(fd, buf, sizeof(buf) - 1);
+    int saved = errno;
+    close(fd);
+    if (got < 0) {
+        errno = saved;
+        return -1;
+    }
+    buf[got] = '\0';
+    char *line = buf;
+    int found = 0;
+    while (line != NULL && *line != '\0') {
+        char *next = strchr(line, '\n');
+        if (next != NULL) {
+            *next++ = '\0';
+        }
+        /* Fields before the optional separator: id parent major:minor root
+         * mountpoint options...  The mount point is the fifth field.  Parse a
+         * copy because strtok_r modifies the buffer. */
+        char scratch[4096];
+        if (strlen(line) < sizeof(scratch)) {
+            memcpy(scratch, line, strlen(line) + 1);
+            char *save = NULL;
+            char *field = strtok_r(scratch, " ", &save);
+            int index = 0;
+            while (field != NULL) {
+                if (index == 4) {
+                    if (strcmp(field, mount) == 0) {
+                        found = 1;
+                    }
+                    break;
+                }
+                field = strtok_r(NULL, " ", &save);
+                index++;
+            }
+        }
+        if (found) {
+            break;
+        }
+        line = next;
+    }
+    return found;
+}
+
+/*
+ * Check the explicit directory-volume policy.
+ *
+ * Returns 1 when /volN is listed in volumes.json, 0 when the file is absent
+ * (older installations; the mount-point check still applies), -1 when the
+ * file exists but does not list the volume or cannot be parsed.  The caller
+ * treats -1 as a hard failure rather than guessing.
+ */
+static int configured_volume(const char *mount)
+{
+    int fd = open(VOLUME_CONFIG, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return errno == ENOENT ? 0 : -1;
+    }
+    char buf[65536];
+    ssize_t got = read(fd, buf, sizeof(buf) - 1);
+    int saved = errno;
+    close(fd);
+    if (got < 0) {
+        errno = saved;
+        return -1;
+    }
+    buf[got] = '\0';
+
+    /* Minimal JSON string scan for "mount" : "<value>".  The installer writes
+     * a flat list of objects; being tolerant of whitespace keeps the shim
+     * independent of the JSON writer used by the CLI. */
+    const char *p = buf;
+    while ((p = strstr(p, "\"mount\"")) != NULL) {
+        p += 7;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+            p++;
+        }
+        if (*p != ':') {
+            continue;
+        }
+        p++;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+            p++;
+        }
+        if (*p != '"') {
+            continue;
+        }
+        p++;
+        const char *end = strchr(p, '"');
+        if (end == NULL) {
+            return -1;
+        }
+        size_t len = (size_t)(end - p);
+        if (len == strlen(mount) && memcmp(p, mount, len) == 0) {
+            return 1;
+        }
+        p = end + 1;
+    }
+    return -1;
+}
+
+/*
+ * Resolve "/volN/UID" starting from a trusted root file descriptor, refusing
+ * symlinks at every component.  Only the final component is protected by the
+ * old implementation; an intermediate "/volN" replaced by a symlink could
+ * redirect the trash rename (and the subsequent purge) to an arbitrary path.
+ * The volume must also be part of the explicit configuration (or, for older
+ * installations without volumes.json, an active mount point) and currently
+ * mounted, so a lost bind mount cannot silently write into the container
+ * layer.
+ */
 static int open_volume_base(const struct vol_path *vp)
 {
-    return open(vp->base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int root = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (root < 0) {
+        return -1;
+    }
+    const char *volname = vp->volume[0] == '/' ? vp->volume + 1 : vp->volume;
+    int vfd = openat(root, volname,
+                     O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int saved = errno;
+    close(root);
+    if (vfd < 0) {
+        errno = saved;
+        return -1;
+    }
+
+    int configured = configured_volume(vp->volume);
+    if (configured < 0) {
+        close(vfd);
+        errno = ENODEV;
+        return -1;
+    }
+    int mounted = mount_point_present(vp->volume);
+    if (mounted < 0) {
+        close(vfd);
+        errno = ENODEV;
+        return -1;
+    }
+    if (!mounted && getenv("FNOS_VOLUME_ALLOW_UNMOUNTED") == NULL) {
+        /* Refuse to write below a directory that is not a mount point: the
+         * container's writable layer is not durable storage. */
+        close(vfd);
+        compat_log("volume: %s is not a mount point; refusing", vp->volume);
+        errno = ENODEV;
+        return -1;
+    }
+
+    char uidbuf[16];
+    if (snprintf(uidbuf, sizeof(uidbuf), "%u", (unsigned)vp->uid) >=
+        (int)sizeof(uidbuf)) {
+        close(vfd);
+        errno = EINVAL;
+        return -1;
+    }
+    int bfd = openat(vfd, uidbuf,
+                     O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    saved = errno;
+    close(vfd);
+    errno = saved;
+    return bfd;
 }
 
 /*
@@ -894,9 +1094,14 @@ static int move_to_trash(const char *path)
     return rc;
 }
 
-/* Remove a directory tree without following symlinks. */
-static int purge_dir_at(int parent_fd, const char *name)
+/* Remove a directory tree without following symlinks.  ``depth`` bounds the
+ * recursion so a maliciously deep tree cannot exhaust the process stack. */
+static int purge_dir_at(int parent_fd, const char *name, int depth)
 {
+    if (depth > MAX_PURGE_DEPTH) {
+        errno = ELOOP;
+        return -1;
+    }
     int fd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         return -1;
@@ -946,7 +1151,7 @@ static int purge_dir_at(int parent_fd, const char *name)
             break;
         }
         if (S_ISDIR(st.st_mode)) {
-            if (purge_dir_at(fd, ent->d_name) != 0) {
+            if (purge_dir_at(fd, ent->d_name, depth + 1) != 0) {
                 rc = -1;
                 break;
             }
@@ -995,7 +1200,7 @@ static int purge_path(const char *path, bool is_dir)
      * trusting the caller-provided flag.  A race that swaps a directory for a
      * symlink then hits unlinkat/openat(O_NOFOLLOW) instead of following it.
      */
-    int rc = S_ISDIR(st.st_mode) ? purge_dir_at(parent, final)
+    int rc = S_ISDIR(st.st_mode) ? purge_dir_at(parent, final, 0)
                                  : unlinkat(parent, final, 0);
     int saved = errno;
     close(parent);
@@ -1077,10 +1282,29 @@ static void prune_trash_parents(const char *path)
     memcpy(root, path, root_len);
     root[root_len] = '\0';
 
+    /*
+     * Only prune below the trash root of a validated "/volN/UID" volume.
+     * This runs after a successful rename/purge, but a relative path or a
+     * crafted path must not make the shim delete empty directories anywhere
+     * else on the filesystem.
+     */
+    struct vol_path vp;
+    if (parse_volume_path(path, &vp) != 0) {
+        return;
+    }
+    char expected[PATH_MAX];
+    if (snprintf(expected, sizeof(expected), "%s/.@#local/trash", vp.base) >=
+        (int)sizeof(expected)) {
+        return;
+    }
+    if (strcmp(root, expected) != 0) {
+        return;
+    }
+
     int fds[64];
     const char *comps[64];
     int depth = 0;
-    int dirfd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int dirfd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dirfd < 0) {
         return;
     }
@@ -1201,23 +1425,100 @@ int unlinkat(int dirfd, const char *path, int flags)
     return real_unlinkat(dirfd, path, flags);
 }
 
+/*
+ * Number of arguments a syscall actually consumes.  glibc's variadic
+ * syscall() has no way to know how many the caller passed, so reading all
+ * six unconditionally is undefined behaviour for every call with fewer
+ * arguments.  Reading only the documented arity (and forwarding zeros for
+ * the rest, which the kernel ignores) keeps the call well-defined for the
+ * syscalls fnOS uses.  Unknown numbers keep the historical six-argument
+ * behaviour; they are rare in these services and the extra registers are
+ * still within the caller's ABI frame.
+ */
+static int syscall_arity(long number)
+{
+    switch (number) {
+    case SYS_close:
+    case SYS_fsync:
+    case SYS_fdatasync:
+    case SYS_unlink:
+    case SYS_rmdir:
+    case SYS_dup:
+        return 1;
+    case SYS_fstat:
+    case SYS_lstat:
+    case SYS_stat:
+    case SYS_fchmod:
+    case SYS_rename:
+    case SYS_truncate:
+    case SYS_ftruncate:
+    case SYS_chmod:
+    case SYS_mkdir:
+        return 2;
+    case SYS_read:
+    case SYS_write:
+    case SYS_open:
+    case SYS_lseek:
+    case SYS_chown:
+    case SYS_lchown:
+    case SYS_fchown:
+    case SYS_getdents:
+    case SYS_getdents64:
+    case SYS_unlinkat:
+    case SYS_mkdirat:
+    case SYS_madvise:
+    case SYS_dup2:
+    case SYS_dup3:
+        return 3;
+    case SYS_openat:
+    case SYS_newfstatat:
+    case SYS_faccessat:
+    case SYS_faccessat2:
+    case SYS_renameat:
+    case SYS_readlinkat:
+    case SYS_fchmodat:
+    case SYS_getxattr:
+    case SYS_lgetxattr:
+    case SYS_fgetxattr:
+    case SYS_listxattr:
+    case SYS_llistxattr:
+    case SYS_flistxattr:
+    case SYS_removexattr:
+    case SYS_lremovexattr:
+    case SYS_fremovexattr:
+        return 4;
+    case SYS_setxattr:
+    case SYS_lsetxattr:
+    case SYS_fsetxattr:
+    case SYS_renameat2:
+    case SYS_fchownat:
+    case SYS_statx:
+    case SYS_linkat:
+    case SYS_symlinkat:
+        return 5;
+    default:
+        return MAX_SYSCALL_ARGS;
+    }
+}
+
 long syscall(long number, ...)
 {
     pthread_once(&init_once, compat_init);
+    int arity = syscall_arity(number);
+    unsigned long args[MAX_SYSCALL_ARGS] = {0, 0, 0, 0, 0, 0};
     va_list ap;
     va_start(ap, number);
-    unsigned long a1 = va_arg(ap, unsigned long);
-    unsigned long a2 = va_arg(ap, unsigned long);
-    unsigned long a3 = va_arg(ap, unsigned long);
-    unsigned long a4 = va_arg(ap, unsigned long);
-    unsigned long a5 = va_arg(ap, unsigned long);
-    unsigned long a6 = va_arg(ap, unsigned long);
+    for (int i = 0; i < arity; i++) {
+        args[i] = va_arg(ap, unsigned long);
+    }
     va_end(ap);
-    if (number == SYS_unlinkat && (long)a1 < -100) {
-        int rc = handle_magic((long)a1, (const char *)a2, (int)a3);
+    if (number == SYS_unlinkat && (long)args[0] < -100) {
+        int rc = handle_magic((long)args[0], (const char *)args[1], (int)args[2]);
         if (rc != -2) {
-            compat_log("syscall unlinkat magic=%ld path=%s rc=%d errno=%d", (long)a1,
-                       (const char *)a2 ? (const char *)a2 : "(null)", rc, errno);
+            compat_log("syscall unlinkat magic=%ld path=%s rc=%d errno=%d",
+                       (long)args[0],
+                       (const char *)args[1] ? (const char *)args[1] : "(null)",
+                       rc, errno);
             return rc;
         }
     }
@@ -1225,7 +1526,8 @@ long syscall(long number, ...)
         errno = ENOSYS;
         return -1;
     }
-    return real_syscall(number, a1, a2, a3, a4, a5, a6);
+    return real_syscall(number, args[0], args[1], args[2], args[3], args[4],
+                        args[5]);
 }
 
 int setxattr(const char *path, const char *name, const void *value, size_t size, int flags)

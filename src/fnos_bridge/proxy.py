@@ -38,68 +38,185 @@ MAX_PENDING = 4096
 HANDSHAKE_TIMEOUT = 15.0
 ERROR_BODY_TIMEOUT = 10.0
 
-# fnOS frontend login / session-refresh methods.  A successful response from
-# one of these is the only thing that enables synthetic replies on this
-# connection.
-LOGIN_METHODS = {
+# fnOS frontend login / session-refresh methods.  This set is exact on
+# purpose: matching a method suffix would let any RPC ending in ".login"
+# establish authentication.  The frontend encrypts exactly these methods
+# (observed in index-D1auxRov.js) and all of them are authenticated here.
+LOGIN_METHODS = frozenset({
     "user.login",
     "user.loginVerify",
     "user.loginIntl",
     "user.tokenLogin",
     "user.authToken",
-}
-LOGOUT_METHODS = {"user.logout"}
+    "user.2fa.loginVerify",
+    "user.2fa.resetPassword",
+})
+LOGOUT_METHODS = frozenset({"user.logout"})
+# Responses that carry the visible subject identity used to authorize
+# user-scoped storage synthesis.
+IDENTITY_METHODS = frozenset({"user.info", "user.isAdmin"})
 # Frontend session errors: 4224 triggers a token refresh, 65534 forces a
 # re-login.  Synthetic metadata must stop until a login/refresh succeeds.
 AUTH_ERRNOS = {4224, 65534}
-# A connection that has not carried a successful upstream RPC for this long is
-# treated as stale: synthetic replies are disabled and the request is forwarded
-# so the real session state is observed.
-AUTH_FRESH_SECONDS = 600.0
+# Methods whose upstream handler is expected to fail inside the container
+# because it asks for hardware the host does not expose (trim, reserved
+# partition).  For these, a non-auth upstream failure is the normal outcome
+# and the synthetic reply completes the missing data.  Every other synthetic
+# method is only answered after the upstream itself returns success, so an
+# upstream that rejects the request (wrong signature, expired session) never
+# receives fabricated data.
+SYNTHESIZE_ON_FAILURE = frozenset({
+    "appcgi.sysinfo.getNetInfo",
+    "appcgi.sysinfo.getTrimDisk",
+    "appcgi.sysinfo.getTrimMachineFeature",
+    "appcgi.sysinfo.getReservedPartition",
+})
 
 
 def _is_login_method(method: str) -> bool:
-    if method in LOGIN_METHODS:
-        return True
-    return method.endswith((".login", ".loginVerify", ".loginIntl",
-                             ".tokenLogin", ".authToken"))
+    return method in LOGIN_METHODS
+
+
+def synthetic_release_verdict(response, method, authorized: bool) -> str:
+    """Decide a deferred synthetic reply from the upstream verdict.
+
+    ``send``    release the synthetic replies (upstream accepted the request,
+                or the handler is expected to fail for missing hardware)
+    ``wait``    the frame has no verdict yet (observable update); keep the
+                client waiting for the result-bearing frame
+    ``forward`` forward the upstream frame and never fabricate data
+
+    A wrong signature, an expired token or any other authentication failure
+    takes the ``forward`` branch, so synthetic metadata is only ever produced
+    after fnOS itself accepted the same request.
+    """
+    if not isinstance(response, dict) or "result" not in response:
+        return "wait"
+    result = response.get("result")
+    errno = response.get("errno")
+    accepted = result == "succ" or (
+        result == "fail"
+        and errno not in AUTH_ERRNOS
+        and method in SYNTHESIZE_ON_FAILURE
+    )
+    if accepted and authorized:
+        return "send"
+    return "forward"
+
+
+def encrypted_login_verdict(response, key, info, auth):
+    """Classify an upstream response as the encrypted login verdict.
+
+    Returns ``"succ"``, ``"fail"`` or ``None`` (not the login response).  The
+    encrypted request carries no outer reqid, so the only strictly attributable
+    login response is one whose reqid is unknown to the bridge.  A response for
+    a known forwarded request is never login proof, even if a concurrent
+    request succeeded.  A successful verdict additionally needs the encrypted
+    login payload (``aes``), a login request name, or a token.
+    """
+    if not isinstance(response, dict) or not auth.login_pending:
+        return None
+    result = response.get("result")
+    if result not in ("succ", "fail"):
+        return None
+    if key is not None and info is not None:
+        return None
+    if result == "fail":
+        return "fail"
+    proof = (
+        _is_login_method(str(response.get("req") or "")) or
+        isinstance(response.get("aes"), str) or
+        isinstance(response.get("token"), str)
+    )
+    return "succ" if proof else None
 
 
 @dataclass
 class ConnectionAuth:
-    """Per-WebSocket authentication state observed by the bridge.
+    """Per-WebSocket authentication and identity state.
 
-    The bridge cannot verify fnOS' HMAC signatures itself.  It therefore only
-    synthesizes read-only metadata after the upstream has demonstrably accepted
-    a login/refresh on the same connection, and it forwards (rather than
-    synthesizes) whenever that evidence is missing or stale.  Upstream
-    authentication failures immediately disable synthesis.
+    The bridge cannot verify fnOS' HMAC signatures itself and cannot decrypt
+    the login response (the AES key is generated by the browser).  It only
+    synthesizes metadata after the upstream has accepted a login on the same
+    connection, and it associates the encrypted login response strictly:
+
+    * the encrypted login request is the only request whose inner reqid the
+      bridge never sees, so a successful response carrying an unknown reqid is
+      the login response;
+    * a successful login response must additionally carry the AES payload
+      (``aes``) or a login method name, otherwise a concurrent request's
+      success is not accepted as proof;
+    * there is no fixed freshness window.  Session expiry, logout and token
+      revocation are observed from the upstream and disable synthesis
+      immediately.  Every synthetic method is forwarded upstream first, and
+      its reply is released only after the upstream accepts the same request,
+      so an expired session or a wrong signature is never masked by
+      fabricated metadata.
+
+    ``uid`` and ``admin`` are learned from a successful ``user.info`` response
+    on the same connection (and from top-level login fields when present).
+    Until they are known, user-scoped storage responses are not synthesized.
     """
 
     authenticated: bool = False
-    last_success: float = 0.0
-    # fnOS sends the login credential envelope as {"req": "encrypted", ...}
-    # without a top-level reqid, so it cannot be matched by reqid.  Remember
-    # that an encrypted exchange is in flight and treat its successful response
-    # as the login proof.
     login_pending: bool = False
+    uid: Optional[int] = None
+    admin: Optional[bool] = None
 
     def authorized(self) -> bool:
-        if not self.authenticated:
-            return False
-        return (time.monotonic() - self.last_success) <= AUTH_FRESH_SECONDS
+        return self.authenticated
+
+    def context(self) -> dict:
+        return {
+            "uid": self.uid,
+            "admin": self.admin,
+            "authenticated": self.authenticated,
+        }
 
     def login_success(self) -> None:
         self.authenticated = True
-        self.last_success = time.monotonic()
-
-    def upstream_success(self) -> None:
-        if self.authenticated:
-            self.last_success = time.monotonic()
 
     def reset(self) -> None:
         self.authenticated = False
-        self.last_success = 0.0
+        self.uid = None
+        self.admin = None
+
+    def learn_identity(self, payload: dict) -> None:
+        """Record the subject identity from a visible upstream payload.
+
+        fnOS wraps the visible subject differently across versions and
+        endpoints (``data``, ``userInfo``, ``data.userInfo``).  Scan a small
+        bounded set of mappings instead of assuming one exact shape; an
+        unrecognised payload leaves the previous identity untouched.
+        """
+        if not isinstance(payload, dict):
+            return
+        queue = [payload]
+        seen = set()
+        while queue and len(seen) < 8:
+            source = queue.pop(0)
+            if id(source) in seen:
+                continue
+            seen.add(id(source))
+            uid = source.get("uid")
+            if isinstance(uid, int) and not isinstance(uid, bool) and uid >= 0:
+                self.uid = uid
+            for key in ("admin", "isAdmin", "is_admin"):
+                value = source.get(key)
+                if isinstance(value, bool):
+                    self.admin = value
+                elif isinstance(value, int) and value in (0, 1):
+                    self.admin = bool(value)
+            groups = source.get("groups")
+            if isinstance(groups, list) and self.admin is None:
+                # fnOS reports the administrators group as gid 0 in the
+                # observed user.info payload; keep this only as a hint.
+                if any(isinstance(g, int) and g == 0 for g in groups):
+                    self.admin = True
+            for key in ("data", "userInfo", "user", "info"):
+                nested = source.get(key)
+                if isinstance(nested, dict) and id(nested) not in seen:
+                    queue.append(nested)
 
 
 def _netloc(host: str, port: int) -> str:
@@ -400,7 +517,7 @@ class BridgeProxy:
             tasks = [
                 asyncio.create_task(
                     self._pump_client_to_upstream(
-                        reader, up_writer, writer, client_write_lock, pending, auth
+                        reader, up_writer, pending, auth
                     )
                 ),
                 asyncio.create_task(
@@ -445,7 +562,7 @@ class BridgeProxy:
             await writer.drain()
 
     async def _pump_client_to_upstream(
-        self, reader, up_writer, client_writer, client_lock, pending, auth
+        self, reader, up_writer, pending, auth
     ) -> None:
         assembler = MessageAssembler()
         try:
@@ -477,20 +594,33 @@ class BridgeProxy:
                         synthetic = self.registry.immediate(
                             method, request, self.state,
                             authorized=auth.authorized(),
+                            context=auth.context(),
                         )
                         if synthetic is not None:
-                            for reply in synthetic:
-                                await self._send_text(client_writer, client_lock, dumps_rpc(reply))
-                            self.log(f"answered {method} ({reqid}) through provider")
-                            continue
-                        if self.registry.is_immediate(method):
+                            self.log(
+                                f"deferring synthetic {method} ({reqid}) until "
+                                "the upstream accepts the request"
+                            )
+                        elif self.registry.is_immediate(method):
                             self.log(
                                 f"forwarding {method} ({reqid}) without synthesis: "
-                                "no fresh authenticated upstream login"
+                                "no fresh authenticated upstream login or no "
+                                "authorization for this subject"
                             )
                         if len(pending) >= MAX_PENDING:
                             pending.pop(next(iter(pending)), None)
-                        pending[key] = (method, request)
+                        pending[key] = {
+                            "method": method,
+                            "request": request,
+                            "synthetic": synthetic,
+                            "sent": False,
+                        }
+                # Every request is still forwarded upstream.  A synthesized
+                # reply is not written to the client yet: the upstream must
+                # see the same request first.  That round trip is what proves
+                # the request was accepted by fnOS (valid signature, live
+                # session, authorized subject); only then is the synthetic
+                # data released.  A rejection is forwarded verbatim instead.
                 up_writer.write(encode_frame(opcode, payload, fin=True, mask=True))
                 await up_writer.drain()
         finally:
@@ -514,33 +644,51 @@ class BridgeProxy:
             if complete is None:
                 continue
             opcode, payload = complete
+            suppress = False
             if opcode == OP_TEXT:
                 text = payload.decode("utf-8", "replace")
                 response = parse_rpc_response(text)
                 reqid = response.get("reqid") if response else None
                 key = _reqid_key(reqid)
                 info = pending.get(key) if key is not None else None
+                if info is not None and info.get("synthetic") is not None \
+                        and info.get("done"):
+                    # Trailing observable frame for a request the client has
+                    # already received (synthetic or genuine failure).  Keep
+                    # the tombstone so it cannot arrive as a duplicate reply.
+                    continue
                 method = None
                 request = {}
+                synthetic = None
                 if isinstance(response, dict) and isinstance(response.get("req"), str):
                     method = response["req"]
                 if info is not None:
-                    method = method or info[0]
-                    request = info[1]
-                if (isinstance(response, dict) and auth.login_pending
-                        and response.get("result") in ("succ", "fail")):
-                    auth.login_pending = False
-                    if response.get("result") == "succ":
+                    method = method or info["method"]
+                    request = info["request"]
+                    synthetic = info.get("synthetic")
+                if isinstance(response, dict):
+                    result = response.get("result")
+                    errno = response.get("errno")
+                    # The encrypted login response is the only upstream
+                    # response whose reqid the bridge never saw (the inner
+                    # request is encrypted), so an unknown reqid while a login
+                    # is pending is the actual login verdict.  A response for a
+                    # known forwarded request is never accepted as login proof,
+                    # even if some concurrent request succeeded.
+                    verdict = encrypted_login_verdict(response, key, info, auth)
+                    if verdict == "succ":
+                        auth.login_pending = False
                         auth.login_success()
+                        auth.learn_identity(response)
                         self.log("authenticated upstream via encrypted login")
-                    else:
+                    elif verdict == "fail":
+                        auth.login_pending = False
                         auth.reset()
                         self.log(
                             "encrypted login failed upstream; synthesis disabled"
                         )
-                if method and isinstance(response, dict):
-                    result = response.get("result")
-                    errno = response.get("errno")
+                    # A success without login evidence is not the login
+                    # response; leave the pending flag set and forward it.
                     if result == "fail" and errno in AUTH_ERRNOS:
                         if auth.authenticated:
                             self.log(
@@ -548,24 +696,66 @@ class BridgeProxy:
                                 "synthetic replies disabled"
                             )
                         auth.reset()
-                    elif result == "succ" and _is_login_method(method):
+                    elif result == "succ" and method and _is_login_method(method):
                         auth.login_success()
+                        auth.learn_identity(response)
                         self.log(f"authenticated upstream via {method}")
                     elif result == "succ" and method in LOGOUT_METHODS:
                         auth.reset()
-                    elif result == "succ":
-                        auth.upstream_success()
+                        self.log("logout observed upstream; synthesis disabled")
+                    elif result == "succ" and method in IDENTITY_METHODS:
+                        # The visible identity response is the authoritative
+                        # source for the uid/admin context used by storage
+                        # providers.
+                        auth.learn_identity(response)
                     if result == "fail":
                         self.log(
                             f"upstream fail {method} errno={errno} "
                             f"errmsg={response.get('errmsg', '')!r}"
                         )
-                    patched = self.registry.transform(method, request, response, self.state)
-                    if patched is not None:
-                        if patched.get("result") == "fail":
-                            self.log(f"still failing after transform {method}")
-                        payload = dumps_rpc(patched).encode("utf-8")
+                    if synthetic is not None:
+                        # Deferred synthesis: the upstream's verdict decides
+                        # whether the request was legitimate.  A wrong HMAC or
+                        # a revoked session therefore always reaches the client
+                        # as the genuine upstream failure, never as fabricated
+                        # metadata.
+                        decision = synthetic_release_verdict(
+                            response, method, auth.authorized(),
+                        )
+                        if decision == "wait":
+                            # Observable update without a verdict; the final
+                            # result-bearing frame carries the decision.
+                            suppress = True
+                        elif decision == "send":
+                            if not info.get("sent"):
+                                for reply in synthetic:
+                                    await self._send_text(
+                                        client_writer, client_lock,
+                                        dumps_rpc(reply),
+                                    )
+                                info["sent"] = True
+                            suppress = True
+                        else:
+                            if result == "succ":
+                                self.log(
+                                    f"upstream authorized {method} but the "
+                                    "connection is no longer authenticated"
+                                )
+                            suppress = False
+                    elif method:
+                        patched = self.registry.transform(
+                            method, request, response, self.state,
+                            context=auth.context(),
+                        )
+                        if patched is not None:
+                            if patched.get("result") == "fail":
+                                self.log(f"still failing after transform {method}")
+                            payload = dumps_rpc(patched).encode("utf-8")
                 if key is not None and isinstance(response, dict) and "result" in response:
-                    pending.pop(key, None)
-            client_writer.write(encode_frame(opcode, payload, fin=True, mask=False))
-            await client_writer.drain()
+                    if info is not None and info.get("synthetic") is not None:
+                        info["done"] = True
+                    else:
+                        pending.pop(key, None)
+            if not suppress:
+                client_writer.write(encode_frame(opcode, payload, fin=True, mask=False))
+                await client_writer.drain()

@@ -66,6 +66,8 @@ class PermShimSelfTest(unittest.TestCase):
 
 
 class EnsurePermShimTests(unittest.TestCase):
+    ACTIVE = {"exists": True, "active": True, "enabled": "enabled"}
+
     def test_ensure_is_a_noop_when_already_loaded(self):
         status = {
             "shim_installed": True,
@@ -76,6 +78,9 @@ class EnsurePermShimTests(unittest.TestCase):
         }
         with mock.patch.object(perm_compat, "detect_runtime", return_value="podman"), \
              mock.patch.object(perm_compat, "_require_container"), \
+             mock.patch.object(perm_compat, "install_global_preload",
+                               return_value={"changed": False}), \
+             mock.patch.object(perm_compat, "_unit_state", return_value=self.ACTIVE), \
              mock.patch.object(perm_compat, "wait_for_service", return_value=True), \
              mock.patch.object(perm_compat, "perm_shim_status", return_value=status), \
              mock.patch.object(perm_compat, "install_perm_shim") as installer:
@@ -97,6 +102,9 @@ class EnsurePermShimTests(unittest.TestCase):
                       loaded_in_process=True)
         with mock.patch.object(perm_compat, "detect_runtime", return_value="podman"), \
              mock.patch.object(perm_compat, "_require_container"), \
+             mock.patch.object(perm_compat, "install_global_preload",
+                               return_value={"changed": False}), \
+             mock.patch.object(perm_compat, "_unit_state", return_value=self.ACTIVE), \
              mock.patch.object(perm_compat, "wait_for_service", return_value=True), \
              mock.patch.object(perm_compat, "perm_shim_status",
                                side_effect=[missing, loaded]), \
@@ -117,6 +125,9 @@ class EnsurePermShimTests(unittest.TestCase):
         }
         with mock.patch.object(perm_compat, "detect_runtime", return_value="podman"), \
              mock.patch.object(perm_compat, "_require_container"), \
+             mock.patch.object(perm_compat, "install_global_preload",
+                               return_value={"changed": False}), \
+             mock.patch.object(perm_compat, "_unit_state", return_value=self.ACTIVE), \
              mock.patch.object(perm_compat, "wait_for_service", return_value=True), \
              mock.patch.object(perm_compat, "perm_shim_status", return_value=missing), \
              mock.patch.object(perm_compat, "install_perm_shim"):
@@ -124,6 +135,87 @@ class EnsurePermShimTests(unittest.TestCase):
                 perm_compat.ensure_perm_shim(
                     "fnos-test", services=("trim_main.service",)
                 )
+
+    def test_ensure_skips_units_that_do_not_exist(self):
+        with mock.patch.object(perm_compat, "detect_runtime", return_value="podman"), \
+             mock.patch.object(perm_compat, "_require_container"), \
+             mock.patch.object(perm_compat, "install_global_preload",
+                               return_value={"changed": False}), \
+             mock.patch.object(perm_compat, "_unit_state",
+                               return_value={"exists": False, "active": False,
+                                             "enabled": ""}), \
+             mock.patch.object(perm_compat, "install_perm_shim") as installer:
+            info = perm_compat.ensure_perm_shim(
+                "fnos-test", services=("no_such_unit.service",)
+            )
+        installer.assert_not_called()
+        self.assertEqual(info["services"]["no_such_unit.service"]["action"], "missing")
+        self.assertFalse(info["loaded_in_process"])
+
+    def test_ensure_never_starts_an_inactive_unit(self):
+        with mock.patch.object(perm_compat, "detect_runtime", return_value="podman"), \
+             mock.patch.object(perm_compat, "_require_container"), \
+             mock.patch.object(perm_compat, "install_global_preload",
+                               return_value={"changed": False}), \
+             mock.patch.object(perm_compat, "_unit_state",
+                               return_value={"exists": True, "active": False,
+                                             "enabled": "static"}), \
+             mock.patch.object(perm_compat, "perm_shim_status",
+                               return_value={"shim_installed": True}), \
+             mock.patch.object(perm_compat, "install_perm_shim") as installer:
+            info = perm_compat.ensure_perm_shim(
+                "fnos-test", services=("sysrestore.service",)
+            )
+        installer.assert_called_once()
+        self.assertFalse(installer.call_args.kwargs["restart"])
+        self.assertEqual(
+            info["services"]["sysrestore.service"]["action"], "configured-inactive"
+        )
+
+
+class GlobalPreloadTests(unittest.TestCase):
+    SHIM = "/usr/local/lib/fnos-container/perm_access.so"
+    VOLUME = "/usr/local/lib/fnos-container/volume_semantics.so"
+
+    def _run_ok(self, cmd, check=True, capture=True, input_text=None):
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def test_install_preserves_foreign_entries_and_deduplicates(self):
+        with mock.patch.object(perm_compat, "detect_runtime", return_value="podman"), \
+             mock.patch.object(perm_compat, "_require_container"), \
+             mock.patch.object(perm_compat, "_read_global_preload",
+                               return_value=["/opt/other.so", self.SHIM]), \
+             mock.patch.object(perm_compat, "_write_global_preload") as writer, \
+             mock.patch.object(perm_compat, "run", side_effect=self._run_ok):
+            info = perm_compat.install_global_preload("fnos-test")
+        self.assertTrue(info["changed"])
+        self.assertEqual(
+            info["entries"], [self.SHIM, self.VOLUME, "/opt/other.so"]
+        )
+        writer.assert_called_once()
+
+    def test_install_is_a_noop_when_already_configured(self):
+        with mock.patch.object(perm_compat, "detect_runtime", return_value="podman"), \
+             mock.patch.object(perm_compat, "_require_container"), \
+             mock.patch.object(perm_compat, "_read_global_preload",
+                               return_value=[self.SHIM, self.VOLUME]), \
+             mock.patch.object(perm_compat, "_write_global_preload") as writer, \
+             mock.patch.object(perm_compat, "run", side_effect=self._run_ok):
+            info = perm_compat.install_global_preload("fnos-test")
+        self.assertFalse(info["changed"])
+        writer.assert_not_called()
+
+    def test_uninstall_removes_only_the_named_shim(self):
+        with mock.patch.object(perm_compat, "detect_runtime", return_value="podman"), \
+             mock.patch.object(perm_compat, "_require_container"), \
+             mock.patch.object(perm_compat, "_read_global_preload",
+                               return_value=[self.SHIM, self.VOLUME, "/opt/other.so"]), \
+             mock.patch.object(perm_compat, "_write_global_preload") as writer, \
+             mock.patch.object(perm_compat, "run", side_effect=self._run_ok):
+            info = perm_compat.uninstall_global_preload("fnos-test")
+        self.assertEqual(info["entries"], [self.VOLUME, "/opt/other.so"])
+        self.assertEqual(info["removed"], [self.SHIM])
+        writer.assert_called_once()
 
 
 class PermInstallerTests(unittest.TestCase):
@@ -170,6 +262,9 @@ class PermInstallerTests(unittest.TestCase):
 
         with mock.patch.object(perm_compat, "detect_runtime", return_value="podman"), \
              mock.patch.object(perm_compat, "_require_container"), \
+             mock.patch.object(perm_compat, "_unit_state",
+                               return_value={"exists": True, "active": True,
+                                             "enabled": "enabled"}), \
              mock.patch.object(perm_compat, "run", side_effect=fake_run):
             perm_compat.uninstall_perm_shim(
                 "fnos-test",
