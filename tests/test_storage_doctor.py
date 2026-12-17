@@ -118,5 +118,6 @@ class LocalConfigTests(unittest.TestCase):
                 cfg = cli.cfgmod.load(path)
                 self.assertTrue(cfg.web_local_only)
                 self.assertTrue(cfg.volume_semantics)
+                self.assertTrue(cfg.auto_volume_access)
                 self.assertEqual(cfg.volume_mounts()[0].mount_options(), "Z")
                 self.assertNotEqual(cli.main(args), 0)

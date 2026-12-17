@@ -39,12 +39,12 @@
 | 初始化与管理员账户 | 已验证 |
 | 登录、桌面加载、重启后持久化 | 已验证 |
 | CLI `start` 数据卷 seed 与 `restart` | 已验证 |
-| 可写目录卷 | fnOS 1.2.1202 已验证新建、复制、移动、重命名、下载、跨用户隔离与重启持久化，需显式运行 [prepare-volume](docs/acceptance.md) |
+| 可写目录卷 | fnOS 1.2.1202 已验证新建、复制、移动、重命名、下载、跨用户隔离与重启持久化，支持[自动初始化和应用授权](docs/acceptance.md) |
 | 回收站 / 原生 ACL（bind 目录卷） | 已验证（opt-in `volume_semantics`；trash/restore/clear 与内核级 ACL 强制实测） |
 | 文件管理器上传 | 已验证网页拖拽、下载比对及签名上传 SHA-256 校验 |
 | 存储元数据 | 桥默认开启，按目录所在文件系统报告容量。可写目录卷需要单独配置，不支持原生磁盘管理 |
 | 远程挂载（WebDAV 客户端） | 已验证（opt-in FUSE；挂载、读取、写入成功） |
-| SMB / NFS / WebDAV 共享导出 | 容器内 SMB 认证读写、删除通过。WebDAV 列目录和读写通过，删除返回 405。NFS 未启用 |
+| SMB / NFS / WebDAV 共享导出 | 容器内 SMB 认证读写、删除通过。WebDAV 列目录、建目录、读写和删除通过。NFS 未启用 |
 | 应用中心安装 FPK | 已验证（官方商店应用经 REST 下载、安装、启动、停止；`install_type=root` 装入 `/usr/local/apps`，`persist_apps` 持久化。卷安装型应用与 Web UI 点击流程待验证） |
 | 飞牛音乐、相册、影视 | 已验证音乐扫描和播放、相册上传和缩略图、影视扫描和原画播放，详见[验收记录](docs/acceptance.md) |
 | 嵌套 Docker | 第一阶段禁用 |
@@ -108,9 +108,8 @@
 
 ### 可写目录卷
 
-新部署可使用 `init --local-volume <独立空目录>`，启动并创建账号后运行
-`prepare-volume --mount /vol1 --user <用户名>`。该命令会向容器内的
-`trim.public.mount` 登记卷信息。请先阅读[部署和验收说明](docs/acceptance.md)。
+新部署使用 `init --local-volume <独立空目录>` 会开启 `auto_volume_access`，
+自动登记卷、创建用户私有目录，并将应用目录授权同步到 POSIX ACL。旧配置默认关闭。请先阅读[部署和验收说明](docs/acceptance.md)。
 
 ### 存储元数据模拟（默认启用）
 
@@ -153,6 +152,7 @@ podman exec fnos sh -lc \
 | `stop` / `restart` | 停止/重启容器 |
 | `status` | 显示容器与镜像状态 |
 | `logs` | 查看容器日志 |
+| `sync-access` | 按配置启停用户目录与应用 ACL 自动同步 |
 | `prepare-volume` | 登记指定卷并为已有用户创建私有目录 |
 | `doctor` | 检查运行时、读写模式、SELinux 标签、原生卷记录、兼容层及上传服务 |
 | `bridge` | 手动调试兼容桥：模拟系统状态与只读虚拟卷元数据（虚拟卷默认启用，`--no-virtual-volume` 关闭；托管模式由 `start` 自动部署） |

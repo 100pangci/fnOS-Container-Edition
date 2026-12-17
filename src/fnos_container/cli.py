@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import __version__, config as cfgmod
+from . import __version__, config as cfgmod, access_service
 from .iso import ExtentReader, IsoError, find_entry, read_entry_bytes, sha256_extent, verify_image
 from .rootfs import (
     BuildOptions,
@@ -265,6 +265,7 @@ def cmd_init(args) -> int:
         if data.is_symlink() or (data.exists() and (not data.is_dir() or any(data.iterdir()))):
             raise ValueError(f"新部署需要独立的数据目录：{data}")
         cfg = cfgmod.Config(data_dir=str(data), web_local_only=True, volume_semantics=True,
+                            auto_volume_access=True,
                             volumes=[{"mount": "/vol1", "host_path": str(root),
                                       "relabel": "private", "read_only": False}])
         cfg.validate()
@@ -705,6 +706,8 @@ def cmd_start(args) -> int:
             raise RuntimeError("存储模拟服务安装失败")
         if cfg.volume_semantics and not _apply_volume_semantics(cfg, runtime):
             raise RuntimeError("卷语义兼容层安装失败")
+        if cfg.auto_volume_access:
+            access_service.configure(cfg.container_name, runtime, True)
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
         eprint(f"错误：新容器启动失败：{exc}")
         run([runtime, "rm", "-f", cfg.container_name], check=False)
@@ -788,6 +791,8 @@ def cmd_restart(args) -> int:
         eprint(f"错误：容器重启失败：{(proc.stderr or proc.stdout or '').strip()}")
         return 9
     print("已重启")
+    if not cfg.auto_volume_access:
+        access_service.configure(cfg.container_name, runtime, False)
     if cfg.storage_simulation:
         if not _apply_storage_simulation(cfg, runtime):
             return 9
@@ -816,6 +821,8 @@ def cmd_restart(args) -> int:
             )
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             eprint(f"警告：卸载卷语义兼容层失败：{exc}")
+    if cfg.auto_volume_access:
+        access_service.configure(cfg.container_name, runtime, True)
     return 0
 
 
@@ -1059,6 +1066,23 @@ def cmd_logs(args) -> int:
     return run(cmd, check=False, capture=False).returncode
 
 
+def cmd_sync_access(args) -> int:
+    cfg = _load_cfg(args)
+    cfg.validate()
+    runtime = detect_runtime(args.runtime or cfg.runtime)
+    if cfg.auto_volume_access:
+        mismatches = _mount_mismatches(runtime, cfg)
+        if mismatches:
+            raise ValueError("；".join(mismatches))
+        installed = run([runtime, "exec", cfg.container_name, "cat",
+                         access_service.SIM_DIR + "/volumes.json"])
+        if json.loads(installed.stdout) != cfg.bridge_volumes():
+            raise ValueError("容器内卷配置不一致，请先应用存储模拟配置")
+    access_service.configure(cfg.container_name, runtime, cfg.auto_volume_access)
+    print("目录与 ACL 自动同步已启用" if cfg.auto_volume_access else "目录与 ACL 自动同步已停用")
+    return 0
+
+
 def cmd_prepare_volume(args) -> int:
     cfg = _load_cfg(args)
     cfg.validate()
@@ -1138,6 +1162,13 @@ def cmd_doctor(args) -> int:
                 add(f"native volume {volume.mount}", probe.returncode == 0,
                     "ID 和 UUID 一致" if not probe.returncode else
                     probe.stderr.strip() or "未登记，请在创建用户后运行 prepare-volume")
+        if cfg.auto_volume_access:
+            worker = run([runtime, "exec", cfg.container_name, "systemctl", "is-active",
+                          access_service.SERVICE], check=False)
+            error = run([runtime, "exec", cfg.container_name, "cat",
+                         "/run/fnos-volume-access/error"], check=False)
+            add("volume access sync", worker.returncode == 0 and error.returncode != 0,
+                error.stdout.strip() or worker.stdout.strip())
         if cfg.volume_semantics:
             for service in VOLUME_SERVICES:
                 for kind, status in (("volume_semantics", shim_status),
@@ -1372,6 +1403,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tail", type=int, default=200)
     p.add_argument("-f", "--follow", action="store_true")
     p.set_defaults(func=cmd_logs)
+
+    p = sub.add_parser("sync-access", help="按 auto_volume_access 配置启停用户目录和 ACL 自动同步")
+    p.add_argument("--config")
+    p.add_argument("--runtime", choices=["podman", "docker"])
+    p.set_defaults(func=cmd_sync_access)
 
     p = sub.add_parser("prepare-volume", help="显式登记可写目录卷并初始化指定用户目录")
     p.add_argument("--config")

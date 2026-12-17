@@ -572,6 +572,74 @@ static int configured_volume(const char *mount)
     return -1;
 }
 
+/* The native account wizard calls trim_set_quota even for "unlimited".
+ * Accept that no-op only on explicitly managed, writable noquota mounts. */
+static bool noquota_mount(const char *volume)
+{
+    FILE *f = fopen("/proc/self/mountinfo", "re");
+    if (!f) return false;
+    char *line = NULL;
+    size_t cap = 0;
+    bool ok = false;
+    while (getline(&line, &cap, f) >= 0) {
+        char *opts = strrchr(line, ' ');
+        char *state = NULL;
+        char *target = strtok_r(line, " ", &state);
+        for (int i = 0; target && i < 4; i++) target = strtok_r(NULL, " ", &state);
+        if (!target || strcmp(target, volume)) continue;
+        char *options = strtok_r(NULL, " ", &state);
+        if (!opts || !options || strncmp(options, "rw,", 3) != 0) break;
+        state = NULL;
+        for (char *p = strtok_r(opts + 1, ",\n", &state); p;
+             p = strtok_r(NULL, ",\n", &state)) {
+            if (strcmp(p, "noquota") == 0) ok = true;
+        }
+        break;
+    }
+    free(line);
+    fclose(f);
+    return ok;
+}
+
+int trim_set_quota(const char *path, unsigned int uid, int64_t limit)
+{
+    size_t digits;
+    if (path && uid >= 1000 && uid != 65534 &&
+        !strncmp(path, "/vol", 4) && path[4] >= '1' && path[4] <= '9' &&
+        (digits = strspn(path + 4, "0123456789")) <= 4 &&
+        access("/run/fnos-volume-access", F_OK) == 0) {
+        char volume[32], home[64];
+        snprintf(volume, sizeof volume, "/vol%.*s", (int)digits, path + 4);
+        snprintf(home, sizeof home, "%s/%u", volume, uid);
+        if (!strcmp(path, home) && configured_volume(volume) == 1 &&
+            noquota_mount(volume)) {
+            struct stat st;
+            compat_log("quota: path=%s uid=%u limit=%lld", home, uid, (long long)limit);
+            if (limit != -1) {
+                errno = EOPNOTSUPP;
+                return -1;
+            }
+            if (lstat(home, &st) != 0) return -1;
+            if (!S_ISDIR(st.st_mode) || st.st_uid != uid) {
+                errno = EACCES;
+                return -1;
+            }
+            return 0;
+        }
+    }
+    typedef int (*quota_fn)(const char *, unsigned int, int64_t);
+    quota_fn original = (quota_fn)dlsym(RTLD_NEXT, "trim_set_quota");
+    if (original) return original(path, uid, limit);
+    /* storage.hdl can load its dependencies with RTLD_LOCAL. */
+    void *lib = dlopen("libquota.so.0.2", RTLD_NOLOAD | RTLD_NOW);
+    original = lib ? (quota_fn)dlsym(lib, "trim_set_quota") : NULL;
+    int rc = original ? original(path, uid, limit) : -1;
+    int saved = original ? errno : ENOSYS;
+    if (lib) dlclose(lib);
+    errno = saved;
+    return rc;
+}
+
 /*
  * Resolve "/volN/UID" starting from a trusted root file descriptor, refusing
  * symlinks at every component.  Only the final component is protected by the

@@ -16,8 +16,24 @@ cfg="$HOME/.config/fnos-test/config.json"
 ./fnos-container start --config "$cfg" --wait 120
 ```
 
-打开 http://127.0.0.1:5666/ 创建管理员。若出现系统内部错误或“创建用户目录失败”，
-先刷新并确认账号能登录。为每个已存在的用户单独执行以下命令，将示例用户名改为实际值。
+打开 http://127.0.0.1:5666/ 创建管理员。新配置的 `auto_volume_access` 已开启。
+容器内的 `fnos-volume-access.service` 每 5 秒检查可写卷、用户和应用授权，
+补齐缺失的卷登记和用户私有目录（0700）。网页新建用户后检查其能否登录并上传。
+本次验证的 XFS 挂载为 `noquota`，请选不限额，兼容层不模拟有限容量配额。
+
+## 已有实例升级与停用
+
+先备份数据库和卷数据，确认已配置可写卷，并开启 `persist_trim_etc`、
+`storage_simulation` 和 `volume_semantics`。在原配置中添加 `"auto_volume_access": true`，
+运行 `./fnos-container restart --config "$cfg"` 更新桥接服务和兼容库。
+运行 `./fnos-container doctor --config "$cfg"` 检查同步状态。异常时在容器内查看
+`journalctl -u fnos-volume-access.service`，同步失败期间旧授权可能仍然有效。
+
+移除卷配置前，先将开关改为 false，在运行中的实例执行
+`./fnos-container sync-access --config "$cfg"`。该命令按开关启停服务，
+停用时恢复未发生冲突的原 ACL，保留数据库记录和用户文件。确认权限后再移除卷。
+
+若保持关闭，可为每个已有用户手动执行以下命令。
 
 ```bash
 ./fnos-container prepare-volume --config "$cfg" --mount /vol1 --user fnaccept
@@ -37,7 +53,15 @@ cfg="$HOME/.config/fnos-test/config.json"
 
 ## 应用访问
 
-先在文件管理器中创建专用子目录，再从系统设置的应用权限页授权。严格的 0700
+先在文件管理器中创建专用子目录，再从系统设置的应用权限页授权。开启同步后，
+只读、读写和禁止访问分别映射为目录的 `r-x`、`rwx`、`---`，按需给祖先目录添加穿越权限。
+不会递归改写文件权限。删除授权记录会恢复原 ACL，原有组权限仍可能允许访问。
+移动或删除授权目录前请先撤权并确认同步完成。已有手工条目、ACL 或目录身份变化
+可能导致冲突，需核对原权限和 `/usr/trim/etc/fnos-container-access.json` 中的记录。
+
+### 未开启同步时手动设置
+
+严格的 0700
 用户根目录可能仍会阻止应用穿过父目录。以下命令仅适用于本次新建的测试目录，
 先用 `getfacl` 查看现有 ACL，避免重新计算 mask 扩大其他条目的有效权限。
 测试的音乐账号是 `trim.music`，影视是 `trim-media`。仅给父目录搜索权限，
@@ -66,10 +90,10 @@ XFS 目录卷。测试使用独立数据目录，未挂载任何宿主块设备�
 | 相册 0.9.18 | 网页上传 JPEG、索引入库、缩略图请求 200 |
 | 影视 0.9.9 | 其他视频库扫描 18 MB 样片，生成缩略图，1280×720 原画播放。默认过滤小于 3 MB 的文件 |
 | SMB | 启动原生 smbd 后，在容器内通过用户共享上传、下载、删除，SHA-256 相同，匿名登录被拒 |
-| WebDAV | 容器内 5005 端口 PROPFIND 207、PUT 201、GET 200，DELETE 405，服务日志显示权限检查失败 |
+| WebDAV | 容器内 5005 端口 PROPFIND 207、PUT 201、GET 200，MKCOL 201，文件和目录 DELETE 204，父目录只读时删除返回 405 且内容保留 |
 | 仍有限制 | 未发布共享端口，未验证局域网客户端、卷安装型 FPK、NFS、硬件转码和 Docker Compose。未验证重建容器后的应用账号重建 |
 
-`doctor` 读取 `/proc/<pid>/maps` 受限时会报告无法确认映射。启动初期四项服务均可读取，
+`doctor` 读取 `/proc/<pid>/maps` 受限时会报告无法确认映射。启动初期受检服务均可读取，
 重启后 trim_main、trim_upload 的映射在运行一段时间后不可读，文件操作实测仍通过。
 不要为检查映射增加特权。SELinux 审计中，受限进程启动 Podman 可能产生
 `nnp_transition` 拒绝。本次使用匹配版本的 podman-remote 连接已有的本机用户套接字后，
@@ -78,6 +102,7 @@ XFS 目录卷。测试使用独立数据目录，未挂载任何宿主块设备�
 
 在隔离测试实例中设置 [测试凭据](testing.md)，启用 `FNOS_LIVE_APPCENTER=1`、
 `FNOS_LIVE_FILES=1`、`FNOS_LIVE_ACL_ACCOUNT=trim.music` 和 `FNOS_CONTAINER`。
+设置 `FNOS_LIVE_DAV_SHARE=MusicTest` 测试已开启的 WebDAV 可写共享。
 另配置 `FNOS_TEST_USER_A`、`FNOS_TEST_PASSWORD_A`、`FNOS_TEST_USER_B`、
 `FNOS_TEST_PASSWORD_B` 两组普通账号。运行 `python3 -m unittest discover -s tests -v`。
 文件回归仅操作 UID 1000 的唯一临时目录，不清空用户回收站。

@@ -23,6 +23,7 @@
   "volumes": [],
   "ulimit_core_zero": true,
   "media_mounts": [],
+  "auto_volume_access": false,
   "volume_semantics": false,
   "storage_mode": "none",
   "loop_device": "",

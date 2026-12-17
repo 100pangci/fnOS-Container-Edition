@@ -153,6 +153,7 @@ class Config:
     # it never fabricates success.  Off by default; it does not change mounts
     # or SELinux.
     volume_semantics: bool = False
+    auto_volume_access: bool = False
 
     # Opt-out io_uring support for native services (uploadsrv).  `start`
     # derives a seccomp profile from the runtime's own default profile that
@@ -440,6 +441,14 @@ class Config:
         for name, port in (("http_port", self.http_port), ("https_port", self.https_port)):
             if not isinstance(port, int) or not 1 <= port <= 65535:
                 raise ValueError(f"{name} must be an integer in 1..65535")
+        if not isinstance(self.auto_volume_access, bool):
+            raise ValueError("auto_volume_access must be a boolean")
+        if self.auto_volume_access and not (
+            self.volume_semantics and self.storage_simulation and self.persist_trim_etc
+            and any(not vol.read_only for vol in self.volume_mounts())
+        ):
+            raise ValueError("auto_volume_access requires a writable volume, volume_semantics, "
+                             "storage_simulation and persist_trim_etc")
         if not isinstance(self.web_local_only, bool):
             raise ValueError("web_local_only must be a boolean")
         if self.http_port == self.https_port:

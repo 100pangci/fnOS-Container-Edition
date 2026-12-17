@@ -48,11 +48,11 @@ still under development:
 | Initialization and administrator account | Verified |
 | Login, desktop, persistence across restarts | Verified |
 | CLI `start` data-volume seeding and `restart` | Verified |
-| Writable bind mounts | Verified on 1.2.1202 with explicit `prepare-volume`, including browser drag-and-drop, file operations and isolation between two users |
+| Writable bind mounts | Verified on 1.2.1202 with automatic user directory setup, including browser drag-and-drop, file operations and isolation between two users |
 | Trash / native ACL on bind-mounted volumes | Verified (opt-in `volume_semantics`; trash/restore/clear and kernel-enforced ACL) |
 | Storage metadata | The bridge reports real filesystem capacity. Writable bind mounts need explicit configuration |
 | Remote mount (WebDAV client) | Verified (opt-in FUSE; mount, read and write succeed) |
-| SMB / NFS / WebDAV share export | Authenticated SMB read, write and delete verified inside the container. WebDAV read and write passed, DELETE returned 405. NFS disabled |
+| SMB / NFS / WebDAV share export | Authenticated SMB read, write and delete verified inside the container. WebDAV read, write, MKCOL and DELETE passed. NFS disabled |
 | Application Center FPK installation | Verified (an official store app was downloaded, installed, started and stopped through the REST API; `install_type=root` apps live in `/usr/local/apps`, persisted by `persist_apps`; volume-type apps and the Web UI click path are not yet verified) |
 | fnOS Music / Photos / Media | Music and video indexing and playback plus photo upload and thumbnail generation verified on 1.2.1202 |
 | Nested Docker | Disabled in stage 1 |
@@ -65,10 +65,9 @@ configuration and [docs/app-center.md](docs/app-center.md) for the App Center
 flow. The documentation is currently written in Chinese.
 
 For a new local test instance, `init --local-volume DIR` uses an empty
-private directory with `:Z` and binds the web ports to loopback. Once an
-account exists, `prepare-volume --mount /vol1 --user USER` inserts a missing
-mount record into the container's trim database and creates a private
-directory. See [deployment and results](docs/acceptance.md).
+private directory with `:Z` and binds the web ports to loopback. It enables
+`auto_volume_access` to register volumes, create private user directories and
+sync application permissions to POSIX ACLs. Existing configurations default to off. See [deployment and results](docs/acceptance.md).
 
 ## Requirements
 

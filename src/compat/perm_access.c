@@ -849,8 +849,9 @@ static int check_final_at(int parent, const char *base, bool nofollow,
  * subject, but uses the process's own credentials for path resolution so it
  * works from the root-run fnOS service.
  */
-static int check_path(const char *path, bool nofollow, uint32_t uid,
-                      const uint32_t *groups, uint32_t ngroups, int mode)
+static int check_path_stat(const char *path, bool nofollow, uint32_t uid,
+                           const uint32_t *groups, uint32_t ngroups, int mode,
+                           struct stat *st_out)
 {
     if (path == NULL || path[0] == '\0') {
         errno = ENOENT;
@@ -931,11 +932,17 @@ static int check_path(const char *path, bool nofollow, uint32_t uid,
         return -1;
     }
     int rc = check_final_at(dirfd, base, nofollow, uid, groups, ngroups, mode,
-                            NULL);
+                            st_out);
     int saved = errno;
     close(dirfd);
     errno = saved;
     return rc;
+}
+
+static int check_path(const char *path, bool nofollow, uint32_t uid,
+                      const uint32_t *groups, uint32_t ngroups, int mode)
+{
+    return check_path_stat(path, nofollow, uid, groups, ngroups, mode, NULL);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1340,13 +1347,19 @@ static void trim_resolve_subject(const struct fnos_access_req *req,
     subject->ngroups = 1;
 }
 
+/* fnOS 1.2.1202 WebDAV requests permission to add a subdirectory or remove a child on
+ * the resolved parent directory. No target inode is available here. */
+#define TRIM_ADD_DIRECTORY 0x8
+#define TRIM_DELETE_CHILD 0x2000
+
 static int handle_magic(const struct fnos_access_req *req, int mode, int flags)
 {
     if (req == NULL || req->path == NULL) {
         errno = EFAULT;
         return -1;
     }
-    if ((mode & ~(R_OK | W_OK | X_OK)) != 0) {
+    bool directory_op = mode == TRIM_DELETE_CHILD || mode == TRIM_ADD_DIRECTORY;
+    if (!directory_op && (mode & ~(R_OK | W_OK | X_OK)) != 0) {
         errno = EINVAL;
         return -1;
     }
@@ -1362,6 +1375,24 @@ static int handle_magic(const struct fnos_access_req *req, int mode, int flags)
     trim_resolve_subject(req, &subject);
 
     bool nofollow = (flags & AT_SYMLINK_NOFOLLOW) != 0;
+    if (directory_op) {
+        struct stat st;
+        if (check_path_stat(req->path, nofollow, subject.uid, subject.groups,
+                            subject.ngroups, W_OK | X_OK, &st) != 0)
+            return -1;
+        if (!S_ISDIR(st.st_mode)) {
+            errno = ENOTDIR;
+            return -1;
+        }
+        /* Without a child inode only the directory owner or root can be
+         * positively authorized for a sticky directory. */
+        if (mode == TRIM_DELETE_CHILD && (st.st_mode & S_ISVTX) &&
+            subject.uid && subject.uid != st.st_uid) {
+            errno = EPERM;
+            return -1;
+        }
+        return 0;
+    }
     return check_path(req->path, nofollow, subject.uid, subject.groups,
                       subject.ngroups, mode);
 }
@@ -2569,6 +2600,13 @@ static void test_trim_helpers(void)
     memset(&req, 0, sizeof req);
     req.path = path;
     req.uid = (uint32_t)getuid();
+    req.path = dir;
+    expect(handle_magic(&req, TRIM_ADD_DIRECTORY, 0) == 0, "mkdir in owned directory");
+    expect(handle_magic(&req, TRIM_DELETE_CHILD, 0) == 0, "delete in owned directory");
+    expect(handle_magic(&req, TRIM_DELETE_CHILD | R_OK, 0) == -1 && errno == EINVAL,
+           "unknown access combination fails closed");
+    req.path = path;
+    expect(handle_magic(&req, TRIM_DELETE_CHILD, 0) == -1, "delete parent must be a directory");
     expect(handle_trim_may_delete(&req) == 1, "trim_may_delete writable dir");
     char ro_dir[PATH_MAX];
     snprintf(ro_dir, sizeof ro_dir, "%s/ro", dir);
@@ -2589,6 +2627,9 @@ static void test_trim_helpers(void)
     req.uid = 65534;
     expect(handle_trim_may_delete(&req) == 0 &&
            (errno == EACCES || errno == EPERM), "trim_may_delete denied");
+
+    req.path = ro_dir;
+    expect(handle_magic(&req, TRIM_DELETE_CHILD, 0) == -1, "no delete on inaccessible directory");
 
     /* libnperm's trim_access() puts its flag word in the ngroups slot while
      * leaving groups NULL; that must not be mistaken for a real group list. */

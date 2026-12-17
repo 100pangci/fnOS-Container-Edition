@@ -73,6 +73,23 @@ SYNTHESIZE_ON_FAILURE = frozenset({
 })
 
 
+async def refresh_user_directories():
+    """Wait for a local database refresh, without passing user-controlled data."""
+    async def refresh():
+        reader, writer = await asyncio.open_unix_connection("/run/fnos-volume-access/refresh.sock")
+        try:
+            await reader.read(1)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    try:
+        await asyncio.wait_for(refresh(), timeout=2)
+    except (OSError, asyncio.TimeoutError):
+        # The native handler always runs and owns the response.
+        pass
+
+
 def _is_login_method(method: str) -> bool:
     return method in LOGIN_METHODS
 
@@ -591,6 +608,8 @@ class BridgeProxy:
                         self.log("encrypted request observed; awaiting upstream result")
                     if method and key is not None:
                         self.log(f"request {method} ({reqid})")
+                        if method == "stor.setUserStorage" and auth.authorized() and auth.admin:
+                            await refresh_user_directories()
                         synthetic = self.registry.immediate(
                             method, request, self.state,
                             authorized=auth.authorized(),

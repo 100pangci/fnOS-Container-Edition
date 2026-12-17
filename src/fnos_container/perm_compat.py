@@ -28,6 +28,7 @@ from .volume_compat import (
     _sha256_file,
     _validate_service,
     build_shim,
+    stage_shim,
     wait_for_service,
 )
 
@@ -55,6 +56,7 @@ DEFAULT_SERVICES = (
     "sysinfo_service.service",    # com.trim.sysinfo.trimAccessStat
     "trim_open_gateway.service",
     "share_service.service",
+    "webdav.service",
     "dlcenter.service",
     "multiple-downloads.service",
     "backup_service.service",
@@ -303,8 +305,7 @@ def install_perm_shim(
         dropin = f"/etc/systemd/system/{service}.d/{PERM_DROPIN_NAME}"
         target = f"{SHIM_DIR}/{PERM_SHIM_NAME}"
         run([runtime, "exec", container, "mkdir", "-p", SHIM_DIR])
-        run([runtime, "cp", str(shim), f"{container}:{target}"])
-        run([runtime, "exec", container, "chmod", "0644", target])
+        stage_shim(run, runtime, container, shim, target)
         if version:
             run(
                 [runtime, "exec", "-i", container, "sh", "-c",

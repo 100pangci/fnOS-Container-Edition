@@ -181,7 +181,7 @@ FNOS_LIVE_APPCENTER=1 FNOS_URL=http://127.0.0.1:5666 \
 }
 ```
 
-1. 创建账号后先按[部署说明](acceptance.md)运行 `prepare-volume`。使用 `./fnos-container doctor --config <配置路径>` 核对实际挂载模式、容器目录访问、
+1. 创建账号后按[部署说明](acceptance.md)确认自动同步，未启用时运行 `prepare-volume`。使用 `./fnos-container doctor --config <配置路径>` 核对实际挂载模式、容器目录访问、
    四个文件服务的进程映射和上传套接字。SELinux 开启时，检查私有卷根目录的类型和
    MCS 类别，以及共享卷根目录的类型和 s0。手动管理的标签不参与比较。
    根目录通过后仍需检查子目录 ACL 和实际应用身份。

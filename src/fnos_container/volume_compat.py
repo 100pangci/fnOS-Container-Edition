@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import uuid
 import time
 from pathlib import Path
 from typing import Iterable, Optional
@@ -138,6 +139,19 @@ def wait_for_service(
         time.sleep(interval)
 
 
+def stage_shim(execute, runtime, container, source, target):
+    """Validate the candidate against container libc before replacing preload."""
+    staged = target + ".candidate-" + uuid.uuid4().hex
+    try:
+        execute([runtime, "cp", str(source), f"{container}:{staged}"])
+        execute([runtime, "exec", container, "chmod", "0644", staged])
+        execute([runtime, "exec", container, "python3", "-I", "-c",
+                 "import ctypes,sys; ctypes.CDLL(sys.argv[1])", staged])
+        execute([runtime, "exec", container, "mv", "-f", staged, target])
+    finally:
+        execute([runtime, "exec", container, "rm", "-f", staged], check=False)
+
+
 def install_shim(
     container: str,
     *,
@@ -168,8 +182,7 @@ def install_shim(
     dropin = f"/etc/systemd/system/{service}.d/50-fnos-volume-semantics.conf"
     target = f"{SHIM_DIR}/{SHIM_NAME}"
     run([runtime, "exec", container, "mkdir", "-p", SHIM_DIR])
-    run([runtime, "cp", str(shim), f"{container}:{target}"])
-    run([runtime, "exec", container, "chmod", "0644", target])
+    stage_shim(run, runtime, container, shim, target)
     if version:
         run(
             [runtime, "exec", "-i", container, "sh", "-c",
