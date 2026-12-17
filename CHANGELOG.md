@@ -5,7 +5,17 @@
 
 ## [Unreleased]
 
+### 兼容性修复
+
+- 修复默认启动与手动安装权限兼容层的未定义函数引用，允许新镜像缺少
+  `/usr/local/apps`。补齐 fnOS 1.2.1202 设置页读取的容量字段。
+
 ### 新增
+
+- `init --local-volume` 创建仅本机可访问的可写卷配置，`prepare-volume`
+  按需登记卷并创建用户目录，详见[实际部署与验收](docs/acceptance.md)。
+- `doctor` 核对挂载读写模式、SELinux 标签、目录可访问性、原生卷记录、
+  四个服务的兼容层映射及上传套接字。新增文件操作和多账号隔离集成测试。
 
 - 标准化真实登录测试工具 `fnos_client` / `fnos-client`：无第三方依赖的
   RSA PKCS#1 v1.5/OAEP、AES-256-CBC、HMAC-SHA256 登录信封，WebSocket

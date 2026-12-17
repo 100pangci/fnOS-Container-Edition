@@ -101,6 +101,7 @@ class Config:
     hostname: str = "fnos"
     http_port: int = 5666
     https_port: int = 5667
+    web_local_only: bool = False
     data_dir: str = str(DEFAULT_DATA_DIR)
     runtime: Optional[str] = None
     extra_ports: list = field(default_factory=list)
@@ -439,6 +440,8 @@ class Config:
         for name, port in (("http_port", self.http_port), ("https_port", self.https_port)):
             if not isinstance(port, int) or not 1 <= port <= 65535:
                 raise ValueError(f"{name} must be an integer in 1..65535")
+        if not isinstance(self.web_local_only, bool):
+            raise ValueError("web_local_only must be a boolean")
         if self.http_port == self.https_port:
             raise ValueError("http_port and https_port must differ")
         self._relabel(self.persist_relabel, field_name="persist_relabel")

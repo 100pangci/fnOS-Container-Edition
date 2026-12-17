@@ -51,6 +51,7 @@ from .config import RELABLE_OPTIONS
 from .io_uring import ensure_profile as ensure_io_uring_profile
 from .io_uring import probe_upload_service
 from .volume_compat import (
+    DEFAULT_SERVICES as VOLUME_SERVICES,
     build_shim,
     ensure_shim,
     install_shim,
@@ -61,6 +62,7 @@ from .perm_compat import (
     DEFAULT_SERVICES as PERM_SERVICES,
     build_perm_shim,
     ensure_perm_shim,
+    install_perm_shim,
     perm_shim_status,
     uninstall_perm_shim,
 )
@@ -251,7 +253,27 @@ def cmd_build(args) -> int:
 
 def cmd_init(args) -> int:
     path = Path(args.config).expanduser() if args.config else None
-    cfg, path, created = cfgmod.init(path, force=args.force)
+    if args.local_volume:
+        path = path or cfgmod.DEFAULT_CONFIG_PATH
+        if path.exists():
+            raise ValueError("--local-volume 仅适用于新配置，已有部署请手动配置 volumes")
+        root = Path(args.local_volume).expanduser()
+        if root.is_symlink() or (root.exists() and (not root.is_dir() or any(root.iterdir()))):
+            raise ValueError("--local-volume 需要独立的空目录，启动时将以 :Z 标记")
+        root = root.resolve()
+        data = path.resolve().with_name(path.stem + "-data")
+        if data.is_symlink() or (data.exists() and (not data.is_dir() or any(data.iterdir()))):
+            raise ValueError(f"新部署需要独立的数据目录：{data}")
+        cfg = cfgmod.Config(data_dir=str(data), web_local_only=True, volume_semantics=True,
+                            volumes=[{"mount": "/vol1", "host_path": str(root),
+                                      "relabel": "private", "read_only": False}])
+        cfg.validate()
+        if root.is_relative_to(cfg.data_path) or path.resolve().is_relative_to(root):
+            raise ValueError("卷目录必须独立于持久化数据和配置文件")
+        cfgmod.save(cfg, path)
+        created = True
+    else:
+        cfg, path, created = cfgmod.init(path, force=args.force)
     cfg.data_path.mkdir(parents=True, exist_ok=True)
     print(("已创建配置" if created else "配置已存在") + f": {path}")
     print(f"数据目录: {cfg.data_path}")
@@ -358,33 +380,54 @@ def _seccomp_mismatch(runtime: str, container: str, wanted) -> bool:
         return True
 
 
-def _actual_mount_map(runtime: str, container: str) -> dict:
-    info = container_inspect(runtime, container)
-    mounts = info.get("Mounts") or []
-    result = {}
-    for mount in mounts:
-        if not isinstance(mount, dict):
+def _check_mount_labels(info, specs, add):
+    """Compare bind roots with the runtime's SELinux mount label, read-only."""
+    expected = (info.get("MountLabel") or "").split(":", 2)
+    for host, target, options in specs:
+        flags = options.split(",")
+        if not {"Z", "z"}.intersection(flags):
             continue
-        destination = mount.get("Destination")
-        source = mount.get("Source")
-        if isinstance(destination, str) and isinstance(source, str):
-            result[destination] = source
-    return result
+        name = f"SELinux {target}"
+        if len(expected) != 3:
+            add(name, False, "容器缺少 MountLabel，无法核对标签")
+            continue
+        wanted = expected[2] if "Z" in flags else expected[2].split(":", 1)[0] + ":s0"
+        try:
+            label = os.getxattr(host, "security.selinux").rstrip(b"\0").decode()
+        except OSError as exc:
+            add(name, False, str(exc))
+            continue
+        actual = label.split(":", 2)[-1]
+        detail = label
+        if actual != wanted:
+            detail += f"（期望 {wanted}，检查是否有其他容器用 :Z 重标此目录）"
+        add(name, actual == wanted, detail)
 
 
 def _mount_mismatches(runtime: str, cfg) -> list:
     info = container_inspect(runtime, cfg.container_name)
     if not info:
         return [f"容器 {cfg.container_name} 不存在"]
-    actual = _actual_mount_map(runtime, cfg.container_name)
+    actual = {m["Destination"]: m for m in info.get("Mounts") or []
+              if isinstance(m, dict) and m.get("Destination") and m.get("Source")}
     expected = cfg.volume_specs()
     mismatches = []
+    if cfg.web_local_only:
+        bindings = (info.get("HostConfig") or {}).get("PortBindings") or {}
+        for port in (cfg.http_port, cfg.https_port):
+            addresses = {item.get("HostIp") for items in bindings.values()
+                         for item in items or [] if str(item.get("HostPort")) == str(port)}
+            if addresses != {"127.0.0.1"}:
+                mismatches.append(f"Web 端口 {port} 未确认仅绑定回环地址")
     for host, container, _options in expected:
-        source = actual.get(container)
+        source = actual.get(container, {}).get("Source")
         if source is None:
             mismatches.append(f"{container} 未挂载（期望 {host}）")
         elif os.path.realpath(source) != os.path.realpath(host):
             mismatches.append(f"{container} 挂载到 {source}（期望 {host}）")
+        elif actual[container].get("RW") == ("ro" in _options.split(",")):
+            mode = "ro" if actual[container]["RW"] else "rw"
+            mismatches.append(f"{container} 读写模式不符（期望 {mode}）")
     expected_targets = {container for _host, container, _options in expected}
     for destination in actual:
         if destination.startswith("/vol") and destination not in expected_targets:
@@ -609,7 +652,7 @@ def cmd_start(args) -> int:
 
     seccomp_profile = None
     if cfg.io_uring:
-        seccomp_profile = ensure_profile(runtime, cfg.data_path)
+        seccomp_profile = ensure_io_uring_profile(runtime, cfg.data_path)
         if seccomp_profile is None:
             eprint(
                 "警告: 无法为容器准备 io_uring seccomp profile；"
@@ -625,6 +668,7 @@ def cmd_start(args) -> int:
         hostname=cfg.hostname,
         http_port=cfg.http_port,
         https_port=cfg.https_port,
+        web_local_only=cfg.web_local_only,
         extra_ports=cfg.extra_ports,
         container_http_port=cfg.simulation_port if cfg.storage_simulation else 5666,
         volumes=cfg.volume_specs(),
@@ -1015,6 +1059,26 @@ def cmd_logs(args) -> int:
     return run(cmd, check=False, capture=False).returncode
 
 
+def cmd_prepare_volume(args) -> int:
+    cfg = _load_cfg(args)
+    cfg.validate()
+    runtime = detect_runtime(args.runtime or cfg.runtime)
+    volume = next((v for v in cfg.volume_mounts() if v.mount == args.mount), None)
+    if not volume or volume.read_only or not cfg.storage_simulation or not cfg.volume_semantics:
+        raise ValueError("需要配置可写目录卷，同时启用 storage_simulation 和 volume_semantics")
+    mismatches = _mount_mismatches(runtime, cfg)
+    if mismatches:
+        raise ValueError("；".join(mismatches))
+    script = Path(__file__).with_name("prepare_volume.py").read_text(encoding="utf-8")
+    result = run([runtime, "exec", "-i", cfg.container_name, "python3", "-I", "-",
+                  volume.mount, str(volume.volume_id), volume.uuid, volume.name, args.user],
+                 input_text=script, check=False)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "目录卷准备失败")
+    print(result.stdout.strip())
+    return 0
+
+
 def cmd_doctor(args) -> int:
     cfg = _load_cfg(args)
     runtime = detect_runtime(args.runtime or cfg.runtime)
@@ -1058,6 +1122,35 @@ def cmd_doctor(args) -> int:
         mismatches = _mount_mismatches(runtime, cfg)
         add("container mounts", not mismatches,
             "consistent" if not mismatches else "; ".join(mismatches))
+        if selinux in ("Enforcing", "Permissive"):
+            _check_mount_labels(container_inspect(runtime, cfg.container_name),
+                                cfg.volume_specs(), add)
+        for volume in volumes:
+            probe = run([runtime, "exec", cfg.container_name, "sh", "-c",
+                         'cd "$1" && ls -A >/dev/null', "sh", volume.mount], check=False)
+            add(f"container access {volume.mount}", probe.returncode == 0,
+                "可列出目录" if not probe.returncode else probe.stderr.strip())
+            if cfg.volume_semantics and cfg.storage_simulation and not volume.read_only:
+                script = Path(__file__).with_name("prepare_volume.py").read_text(encoding="utf-8")
+                probe = run([runtime, "exec", "-i", cfg.container_name, "python3", "-I", "-",
+                             "--check", str(volume.volume_id), volume.uuid],
+                            input_text=script, check=False)
+                add(f"native volume {volume.mount}", probe.returncode == 0,
+                    "ID 和 UUID 一致" if not probe.returncode else
+                    probe.stderr.strip() or "未登记，请在创建用户后运行 prepare-volume")
+        if cfg.volume_semantics:
+            for service in VOLUME_SERVICES:
+                for kind, status in (("volume_semantics", shim_status),
+                                     ("perm_access", perm_shim_status)):
+                    try:
+                        report = status(cfg.container_name, runtime=runtime, service=service)
+                        loaded = bool(report.get("loaded_in_process"))
+                        detail = "已加载" if loaded else "未加载"
+                        if report.get("maps_error"):
+                            detail = "无法确认进程映射，" + report["maps_error"]
+                        add(f"{kind} {service}", loaded, detail)
+                    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                        add(f"{kind} {service}", False, str(exc))
         if cfg.storage_simulation:
             try:
                 svc = simulation_status(cfg.container_name, runtime=runtime)
@@ -1084,9 +1177,9 @@ def cmd_doctor(args) -> int:
         detail = (f"trim_upload: {upload.get('active')}"
                   f" socket={'yes' if upload.get('socket') else 'no'}")
         if upload.get("io_uring_error"):
-            detail += ("; 日志仍报告 io_uring 错误，若 SELinux 为 Enforcing 请安装 "
-                       "selinux/fnos_io_uring.te（见 docs/io-uring.md）")
-        add("upload service", upload.get("active") is True, detail)
+            detail += ("; 日志仍报告 io_uring 错误，请核对 seccomp 和 SELinux AVC，"
+                       "参见 docs/bridge.md")
+        add("upload service", upload.get("active") is True and upload.get("socket") is True, detail)
 
     trimafs = _module_present("trimafs2")
     add("trimafs (expected absent)", not trimafs,
@@ -1244,6 +1337,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config")
     p.add_argument("--image")
     p.add_argument("--force", action="store_true")
+    p.add_argument("--local-volume", metavar="DIR",
+                   help="新配置使用独立空目录作为 /vol1（:Z），开启卷语义，Web 仅限本机")
     p.set_defaults(func=cmd_init)
 
     p = sub.add_parser("start", help="启动容器")
@@ -1277,6 +1372,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tail", type=int, default=200)
     p.add_argument("-f", "--follow", action="store_true")
     p.set_defaults(func=cmd_logs)
+
+    p = sub.add_parser("prepare-volume", help="显式登记可写目录卷并初始化指定用户目录")
+    p.add_argument("--config")
+    p.add_argument("--runtime", choices=["podman", "docker"])
+    p.add_argument("--mount", required=True, help="已配置的目录卷，例如 /vol1")
+    p.add_argument("--user", required=True, help="已创建的 fnOS 用户名")
+    p.set_defaults(func=cmd_prepare_volume)
 
     p = sub.add_parser("doctor", help="环境与部署自检")
     p.add_argument("--config")

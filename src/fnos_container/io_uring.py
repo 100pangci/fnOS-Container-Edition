@@ -140,7 +140,6 @@ def probe_upload_service(runtime: str, container: str) -> dict:
         detail = (proc.stderr or proc.stdout or "").strip()
         if detail:
             info["log_tail"] = detail.splitlines()[-1][:200]
-        return info
     sock = _run([runtime, "exec", container, "test",
                  "-S", "/run/trim_upload_srv.socket"])
     info["socket"] = sock.returncode == 0
@@ -149,5 +148,9 @@ def probe_upload_service(runtime: str, container: str) -> dict:
     tail = (log.stdout or "").strip()
     if tail:
         info["log_tail"] = tail.splitlines()[-1][:200]
-        info["io_uring_error"] = "io_uring" in tail
+        info["io_uring_error"] = any(
+            "io_uring" in line.lower() and any(
+                word in line.lower() for word in ("error", "fail", "denied", "not permitted")
+            ) for line in tail.splitlines()
+        )
     return info

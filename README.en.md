@@ -48,13 +48,13 @@ still under development:
 | Initialization and administrator account | Verified |
 | Login, desktop, persistence across restarts | Verified |
 | CLI `start` data-volume seeding and `restart` | Verified |
-| Full storage volumes in the file manager | Incomplete (WebDAV remote mount verified; read-only loop access verified in a restricted rootful container; native fnOS local volumes not verified) |
+| Writable bind mounts | Verified on 1.2.1202 with explicit `prepare-volume`, including browser drag-and-drop, file operations and isolation between two users |
 | Trash / native ACL on bind-mounted volumes | Verified (opt-in `volume_semantics`; trash/restore/clear and kernel-enforced ACL) |
-| Virtual local-volume metadata (stage A) | Experimental, with simulation on by default and provisioned automatically by `start`; neither the desktop nor the storage page reports “removed”, and System Settings loads normally; read-only `/vol1`, file manager not connected |
+| Storage metadata | The bridge reports real filesystem capacity. Writable bind mounts need explicit configuration |
 | Remote mount (WebDAV client) | Verified (opt-in FUSE; mount, read and write succeed) |
-| SMB / NFS / WebDAV share export | Partially verified (SMB can list shares; read/write blocked by `trim_perms`); WebDAV service not listening; NFS disabled |
+| SMB / NFS / WebDAV share export | Authenticated SMB read, write and delete verified inside the container. WebDAV read and write passed, DELETE returned 405. NFS disabled |
 | Application Center FPK installation | Verified (an official store app was downloaded, installed, started and stopped through the REST API; `install_type=root` apps live in `/usr/local/apps`, persisted by `persist_apps`; volume-type apps and the Web UI click path are not yet verified) |
-| fnOS Photos / Media | Not verified (depends on storage volumes and thumbnails) |
+| fnOS Music / Photos / Media | Music and video indexing and playback plus photo upload and thumbnail generation verified on 1.2.1202 |
 | Nested Docker | Disabled in stage 1 |
 | Kernel / boot upgrades | Unsupported (shared host kernel) |
 
@@ -63,6 +63,12 @@ See [docs/architecture.md](docs/architecture.md) and
 analysis, [docs/remote-mount.md](docs/remote-mount.md) for remote-mount
 configuration and [docs/app-center.md](docs/app-center.md) for the App Center
 flow. The documentation is currently written in Chinese.
+
+For a new local test instance, `init --local-volume DIR` uses an empty
+private directory with `:Z` and binds the web ports to loopback. Once an
+account exists, `prepare-volume --mount /vol1 --user USER` inserts a missing
+mount record into the container's trim database and creates a private
+directory. See [deployment and results](docs/acceptance.md).
 
 ## Requirements
 
@@ -216,6 +222,7 @@ See [examples/config.json](examples/config.json). The default location is
   "hostname": "fnos",
   "http_port": 5666,
   "https_port": 5667,
+  "web_local_only": false,
   "data_dir": "/home/user/.local/share/fnos-container",
   "runtime": null,
   "extra_ports": [],
@@ -228,7 +235,9 @@ See [examples/config.json](examples/config.json). The default location is
   "storage_simulation": true,
   "simulation_port": 5668,
   "simulation_volume_mount": "/vol1",
-  "selinux_relabel": true,
+  "persist_relabel": "private",
+  "media_relabel": "private",
+  "volumes": [],
   "ulimit_core_zero": true,
   "media_mounts": [],
   "volume_semantics": false,
@@ -271,9 +280,12 @@ See [examples/config.json](examples/config.json). The default location is
 - `media_mounts` bind-mounts host directories into the container, e.g.
   `"/srv/media:/vol01"`. At this stage it is only an explicit mount point;
   fnOS volume registration is not implemented.
-- With `selinux_relabel`, data volumes get the `:Z` label. If a host
-  directory is shared with other host services, use `:z` or manage labels
-  yourself and assess the security impact.
+- Set `web_local_only` to true to bind HTTP and HTTPS to `127.0.0.1`.
+  This leaves `extra_ports` unchanged. Recreate the container after changing bindings.
+- `persist_relabel` controls persistent data and `media_relabel` covers legacy
+  media mounts. Each entry in `volumes` has its own `relabel` (default `none`).
+  Both `private` (`:Z`, exclusive) and `shared` (`:z`, shared across containers)
+  recursively change labels on the host.
 - `ulimit_core_zero` prevents crashed container services from generating
   cores, which would otherwise trigger host `systemd-coredump` and SELinux
   denials.

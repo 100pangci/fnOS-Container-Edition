@@ -165,3 +165,37 @@ FNOS_LIVE_APPCENTER=1 FNOS_URL=http://127.0.0.1:5666 \
   自签名证书使用 `--insecure` 会关闭校验。
 - 本工具不保存会话材料；每次调用都会重新登录。
 - 该项目永远不会为了“让测试通过”而伪造登录、授权或文件操作结果。
+
+## 可写目录卷验收
+
+在独立的测试配置中使用不同的 `container_name`、端口、`data_dir` 和空卷目录。
+以下字段合并到 `init` 生成的 JSON，替换宿主路径后再启动。
+
+```json
+{
+  "web_local_only": true,
+  "volume_semantics": true,
+  "volumes": [
+    {"mount": "/vol1", "host_path": "/srv/fnos-test/vol1", "read_only": false, "relabel": "private"}
+  ]
+}
+```
+
+1. 创建账号后先按[部署说明](acceptance.md)运行 `prepare-volume`。使用 `./fnos-container doctor --config <配置路径>` 核对实际挂载模式、容器目录访问、
+   四个文件服务的进程映射和上传套接字。SELinux 开启时，检查私有卷根目录的类型和
+   MCS 类别，以及共享卷根目录的类型和 s0。手动管理的标签不参与比较。
+   根目录通过后仍需检查子目录 ACL 和实际应用身份。
+2. 在应用中心安装音乐后，运行以下测试。它在卷根创建独立临时目录，
+   检查 UID 1000 的文件对应用 UID 授权前、授权后、撤销后的读写打开结果，
+   并检查另一个 UID 不能访问。测试退出时清理该目录。
+   这是内核 ACL 测试，应用界面授权和播放另行验收。
+
+```bash
+FNOS_CONTAINER=fnos-test FNOS_LIVE_ACL_ACCOUNT=trim.music \
+  python3 -m unittest discover -s tests -p test_live_volume_acl.py -v
+```
+
+3. 如上传服务失败，先查 `uploadsrv.log` 与对应时段的 AVC。区分
+   `container_file_t` 目录类别冲突、`io_uring_t:anon_inode` 拒绝和 seccomp 错误。
+   [标签排查](bridge.md#43-selinuxmcs-标签冲突常见问题)列出了私有卷的检查步骤。
+   不要将测试容器以 `:Z` 挂到正在使用的目录上。

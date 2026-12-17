@@ -13,6 +13,7 @@ from fnos_container.io_uring import (  # noqa: E402
     IoUringError,
     derived_profile,
     ensure_profile,
+    probe_upload_service,
 )
 
 BASE_PROFILE = {
@@ -27,6 +28,21 @@ BASE_PROFILE = {
 
 # Real Fedora 45 default profile shape: no io_uring syscall anywhere.
 FEDORA_EXCERPT = dict(BASE_PROFILE)
+
+
+class UploadProbeTests(unittest.TestCase):
+    @mock.patch("shutil.which", return_value="podman")
+    @mock.patch("fnos_container.io_uring._run")
+    def test_inactive_service_still_reads_error(self, run, which):
+        run.side_effect = [
+            mock.Mock(returncode=3, stdout="failed", stderr=""),
+            mock.Mock(returncode=1),
+            mock.Mock(stdout="io_uring_setup failed: Operation not permitted"),
+        ]
+        info = probe_upload_service("podman", "fnos")
+        self.assertFalse(info["active"])
+        self.assertFalse(info["socket"])
+        self.assertTrue(info["io_uring_error"])
 
 
 class DerivedProfileTests(unittest.TestCase):

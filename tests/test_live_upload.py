@@ -12,6 +12,7 @@ The test creates one uniquely named file below ``/vol1/1000``, verifies the
 password.
 """
 
+import asyncio
 import hashlib
 import json
 import os
@@ -107,6 +108,71 @@ class LiveUploadTests(unittest.IsolatedAsyncioTestCase):
             timeout=timeout,
             check=False,
         )
+
+    @unittest.skipUnless(
+        CONTAINER and os.getenv("FNOS_LIVE_FILES") == "1",
+        "set FNOS_LIVE_FILES=1 on a disposable fnOS instance",
+    )
+    async def test_signed_file_lifecycle(self):
+        # File tasks respond with a task ID before completing. Verify actual
+        # contents at every step, including restoration from the mirrored path.
+        root = "vol1/1000/"
+        name = "fnos-live-" + uuid.uuid4().hex
+        folder = root + name
+        trash = root + ".@#local/trash/" + name
+        payload = "文件操作 " + name
+        digest = hashlib.sha256(payload.encode()).hexdigest()
+
+        async def call(method, **params):
+            reply = await self.client.request("file." + method, params)
+            self.assertTrue(reply.get("result") == "succ" or reply.get("taskId"), reply)
+
+        async def verify(path):
+            for _ in range(30):
+                proc = await asyncio.to_thread(self._podman, "sha256sum", "/" + path)
+                if proc.returncode == 0 and proc.stdout.split()[0] == digest:
+                    return
+                await asyncio.sleep(0.2)
+            self.fail(f"missing or incorrect content at {path}")
+
+        await call("mkdir", path=folder)
+        try:
+            await call("mkdir", path=folder + "/copy")
+            record = {"token": self.login.token, "path": folder + "/a.txt",
+                      "content": payload}
+            proc = await asyncio.to_thread(self._podman, "python3", "-I", "-c",
+                                           PROBE, input_text=json.dumps(record))
+            self.assertIn("200 OK", proc.stdout)
+            await verify(record["path"])
+            await call("rename", path=record["path"], newName="b.txt")
+            original = folder + "/b.txt"
+            await verify(original)
+            await call("cp", files=[original], pathTo=folder + "/copy",
+                       overwrite=1, details=True)
+            copied = folder + "/copy/b.txt"
+            await verify(copied)
+            await verify(original)
+            await call("rename", path=copied, newName="c.txt")
+            await call("mv", files=[folder + "/copy/c.txt"], pathTo=folder,
+                       overwrite=1, details=True)
+            moved = folder + "/c.txt"
+            await verify(moved)
+            await call("rm", files=[moved], moveToTrashbin=True)
+            await verify(trash + "/c.txt")
+            self.assertEqual(self._podman("test", "!", "-e", "/" + moved).returncode, 0)
+            await call("trash.restore", files=[trash + "/c.txt"])
+            await verify(moved)
+        finally:
+            # Never clear the user's trash. Only remove our UUID fixture.
+            for path in (folder, trash):
+                if self._podman("test", "-e", "/" + path).returncode == 0:
+                    await call("rm", files=[path], moveToTrashbin=False)
+                    for _ in range(30):
+                        if self._podman("test", "!", "-e", "/" + path).returncode == 0:
+                            break
+                        await asyncio.sleep(0.2)
+                    else:
+                        self.fail(f"fixture cleanup failed for {path}")
 
     @unittest.skipUnless(
         CONTAINER,

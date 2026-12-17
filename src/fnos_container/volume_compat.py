@@ -298,22 +298,15 @@ def shim_status(
         check=False,
     ).stdout.strip()
     loaded_in_process = False
+    maps_error = ""
     if pid.isdigit() and int(pid) > 0:
-        loaded_in_process = (
-            run(
-                [
-                    runtime,
-                    "exec",
-                    container,
-                    "grep",
-                    "-q",
-                    SHIM_NAME,
-                    f"/proc/{pid}/maps",
-                ],
-                check=False,
-            ).returncode
-            == 0
+        probe = run(
+            [runtime, "exec", container, "grep", "-Fq", target, f"/proc/{pid}/maps"],
+            check=False,
         )
+        loaded_in_process = probe.returncode == 0
+        if probe.returncode not in (0, 1):
+            maps_error = (probe.stderr or "").strip() or f"cannot inspect /proc/{pid}/maps"
     return {
         "container": container,
         "service": service,
@@ -325,6 +318,7 @@ def shim_status(
         "up_to_date": up_to_date,
         "loaded_in_environment": loaded,
         "loaded_in_process": loaded_in_process,
+        "maps_error": maps_error,
         "service_state": active or "unknown",
     }
 

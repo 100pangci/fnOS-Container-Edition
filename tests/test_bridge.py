@@ -412,7 +412,7 @@ class ProviderTests(unittest.TestCase):
                 return FakeStat(2000, stat_module.S_IFDIR | 0o700)
             raise FileNotFoundError(path)
 
-        with mock.patch("fnos_bridge.providers.os.stat",
+        with mock.patch("fnos_bridge.providers.os.lstat",
                         side_effect=fake_stat):
             patched = StorageProvider().transform(
                 "stor.getUserStorage", {"reqid": "u3"},
@@ -422,6 +422,16 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(ids, [1])
         self.assertEqual(patched["data"]["stor"][0]["mountPoint"], "/vol1")
 
+    def test_user_storage_capacity_in_settings(self):
+        with mock.patch("fnos_bridge.providers.volume_stats",
+                        return_value={"ready": True, "total": 8192, "free": 2048}):
+            reply = StorageProvider().transform(
+                "stor.getUserStorage", {"reqid": "size"},
+                {"result": "succ", "stor": []}, self.state, context={"admin": True},
+            )
+        row = reply["stor"][0]
+        self.assertEqual((row["fssize"], row["frsize"]), (8192, 2048))
+
     def test_user_storage_requires_directory_owner_match(self):
         import stat as stat_module
 
@@ -429,7 +439,7 @@ class ProviderTests(unittest.TestCase):
             return type("S", (), {"st_uid": 9999,
                                   "st_mode": stat_module.S_IFDIR | 0o700})()
 
-        with mock.patch("fnos_bridge.providers.os.stat",
+        with mock.patch("fnos_bridge.providers.os.lstat",
                         side_effect=fake_stat_dir):
             patched = StorageProvider().transform(
                 "stor.getUserStorage", {"reqid": "u4"},

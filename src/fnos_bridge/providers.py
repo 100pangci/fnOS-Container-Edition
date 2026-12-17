@@ -510,7 +510,7 @@ class StorageProvider(Provider):
         for view in specs:
             user_dir = f"{view.mount}/{uid}"
             try:
-                st = os.stat(user_dir)
+                st = os.lstat(user_dir)
             except OSError:
                 continue
             if statlib.S_ISDIR(st.st_mode) and st.st_uid == uid:
@@ -590,6 +590,9 @@ class StorageProvider(Provider):
             "diskType": volume["diskType"],
             "total": volume["total"],
             "free": volume["free"],
+            "fssize": volume["fssize"],
+            "frsize": volume["frsize"],
+            "readOnly": volume["readOnly"],
             "trashbin": 0,
             "quota": 0,
         }

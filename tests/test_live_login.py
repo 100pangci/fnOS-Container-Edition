@@ -49,5 +49,34 @@ class LiveLoginTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("userInfo", response)
 
 
+
+
+@unittest.skipUnless(URL and os.getenv("FNOS_TEST_USER_A") and os.getenv("FNOS_TEST_USER_B")
+                     and os.getenv("FNOS_TEST_PASSWORD_A") and os.getenv("FNOS_TEST_PASSWORD_B"),
+                     "set FNOS_TEST_USER_A/B and FNOS_TEST_PASSWORD_A/B for isolation checks")
+class LiveIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ordinary_users_cannot_browse_or_upload_to_each_other(self):
+        import uuid
+        async with FnOSClient(URL) as first, FnOSClient(URL) as second:
+            sessions = []
+            for client, key in ((first, "A"), (second, "B")):
+                login = await client.login(os.environ["FNOS_TEST_USER_" + key],
+                                           os.environ["FNOS_TEST_PASSWORD_" + key])
+                self.assertFalse(login.admin)
+                self.assertIsInstance(login.uid, int)
+                sessions.append((client, login.uid))
+            self.assertNotEqual(sessions[0][1], sessions[1][1])
+            for client, owner in sessions:
+                for _, uid in sessions:
+                    path = f"vol1/{uid}"
+                    responses = [
+                        await client.request("file.ls", {"path": path}),
+                        await client.request("file.checkUpload", {
+                            "path": f"{path}/{uuid.uuid4().hex}.txt", "size": 1, "overwrite": 3}),
+                    ]
+                    for reply in responses:
+                        self.assertEqual(reply.get("result"), "succ" if owner == uid else "fail")
+
+
 if __name__ == "__main__":
     unittest.main()

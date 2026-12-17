@@ -1,0 +1,83 @@
+# 可写目录卷部署与验收
+
+## 新建本机测试实例
+
+下例使用用户自行取得的 ISO。新建配置时，`--local-volume` 要求传入不存在或为空的独立目录，
+同时开启 `volume_semantics` 和 `storage_simulation`，将两个 Web 端口限制到 127.0.0.1。
+配置旁的 `config-data` 用于持久化，卷目录和数据目录启动时由 Podman 递归标记为
+私有标签（`:Z`）。不要复用其他容器的目录。已有实例请在原配置中显式指定卷，
+参见[测试说明](testing.md#可写目录卷验收)。
+
+```bash
+cfg="$HOME/.config/fnos-test/config.json"
+./fnos-container build /path/to/fnos.iso --tag localhost/fnos-rootfs:1.2.1202
+./fnos-container init --config "$cfg" --image localhost/fnos-rootfs:1.2.1202 \
+  --local-volume "$HOME/.local/share/fnos-test-vol1"
+./fnos-container start --config "$cfg" --wait 120
+```
+
+打开 http://127.0.0.1:5666/ 创建管理员。若出现系统内部错误或“创建用户目录失败”，
+先刷新并确认账号能登录。为每个已存在的用户单独执行以下命令，将示例用户名改为实际值。
+
+```bash
+./fnos-container prepare-volume --config "$cfg" --mount /vol1 --user fnaccept
+./fnos-container doctor --config "$cfg"
+```
+
+此命令只处理配置中可写、实际挂载且来源相符的卷。它调用容器内的 PostgreSQL，
+向 `trim` 库的 `public.mount` 表补充 ID、UUID 与名称，创建归属目标 UID 的 0700 目录。
+已有相同 ID 和 UUID 时保留记录，冲突、符号链接和目录所有者不符时停止。
+不会修改已有用户目录的权限。文件系统与数据库操作不在一个事务中，若插入失败可能
+留下新建的空目录。改动已有部署前请备份数据库。取消配置不会自动删除记录或文件。
+不要通过存储管理页面格式化或修复目录卷。
+
+应用中心读取原生 `appcgi.sysinfo.getAllVolsInfo`，卷登记后可能需要等待缓存刷新。
+只有桥接页面显示卷时，应用下载仍可能返回 20001。检查返回的 `vols` 是否包含
+对应 `index`、UUID 和 `state=0`。
+
+## 应用访问
+
+先在文件管理器中创建专用子目录，再从系统设置的应用权限页授权。严格的 0700
+用户根目录可能仍会阻止应用穿过父目录。以下命令仅适用于本次新建的测试目录，
+先用 `getfacl` 查看现有 ACL，避免重新计算 mask 扩大其他条目的有效权限。
+测试的音乐账号是 `trim.music`，影视是 `trim-media`。仅给父目录搜索权限，
+给选定媒体目录读取和搜索权限。文件本身也需要可读。没有递归修改文件。
+
+```bash
+podman exec fnos getfacl -p /vol1/1000 /vol1/1000/MusicTest
+podman exec fnos setfacl -m u:trim.music:--x /vol1/1000
+podman exec fnos setfacl -m u:trim.music:r-x /vol1/1000/MusicTest
+```
+
+手动加的 ACL 需要单独撤销。若该账号原先没有 ACL 条目且无其他目录需要穿过
+父目录，执行 `setfacl -x u:trim.music` 分别删除两处条目，并从应用设置取消授权。
+不要依赖应用设置自动撤销手工写入的 ACL。
+
+## 2026-12-17 验收
+
+Fedora 45、SELinux Enforcing、rootless Podman 6.2.1、fnOS 1.2.1202、
+XFS 目录卷。测试使用独立数据目录，未挂载任何宿主块设备。
+
+| 项目 | 结果 |
+|---|---|
+| 文件管理 | 网页新建目录、拖拽、下载内容比对、重命名、复制通过。签名 RPC 移动、回收站恢复和清空通过 |
+| 用户隔离 | UID 1001 和 1002 各自列目录、上传预检成功，互访返回 4101、4352 |
+| 音乐 1.1.19 | 官方商店安装，授权后扫描本地 MP3，音频流 206，播放计时前进。重启后库和播放记录保留 |
+| 相册 0.9.18 | 网页上传 JPEG、索引入库、缩略图请求 200 |
+| 影视 0.9.9 | 其他视频库扫描 18 MB 样片，生成缩略图，1280×720 原画播放。默认过滤小于 3 MB 的文件 |
+| SMB | 启动原生 smbd 后，在容器内通过用户共享上传、下载、删除，SHA-256 相同，匿名登录被拒 |
+| WebDAV | 容器内 5005 端口 PROPFIND 207、PUT 201、GET 200，DELETE 405，服务日志显示权限检查失败 |
+| 仍有限制 | 未发布共享端口，未验证局域网客户端、卷安装型 FPK、NFS、硬件转码和 Docker Compose。未验证重建容器后的应用账号重建 |
+
+`doctor` 读取 `/proc/<pid>/maps` 受限时会报告无法确认映射。启动初期四项服务均可读取，
+重启后 trim_main、trim_upload 的映射在运行一段时间后不可读，文件操作实测仍通过。
+不要为检查映射增加特权。SELinux 审计中，受限进程启动 Podman 可能产生
+`nnp_transition` 拒绝。本次使用匹配版本的 podman-remote 连接已有的本机用户套接字后，
+不再反复触发这类拒绝。另观察到目录扫描和重启期间 killall 读取受限路径的拒绝。
+未安装策略模块，也未关闭告警。私有卷 MCS 排查见 [bridge.md](bridge.md)。
+
+在隔离测试实例中设置 [测试凭据](testing.md)，启用 `FNOS_LIVE_APPCENTER=1`、
+`FNOS_LIVE_FILES=1`、`FNOS_LIVE_ACL_ACCOUNT=trim.music` 和 `FNOS_CONTAINER`。
+另配置 `FNOS_TEST_USER_A`、`FNOS_TEST_PASSWORD_A`、`FNOS_TEST_USER_B`、
+`FNOS_TEST_PASSWORD_B` 两组普通账号。运行 `python3 -m unittest discover -s tests -v`。
+文件回归仅操作 UID 1000 的唯一临时目录，不清空用户回收站。

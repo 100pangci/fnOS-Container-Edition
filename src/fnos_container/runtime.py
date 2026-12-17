@@ -117,6 +117,7 @@ class RunSpec:
     # Container port that host ``http_port`` is published to.  Defaults to
     # nginx (5666); the storage simulation publishes to the bridge instead.
     container_http_port: int = 5666
+    web_local_only: bool = False
 
 
 def _volume_options(options) -> str:
@@ -139,12 +140,13 @@ def _volume_options(options) -> str:
 
 
 def build_run_args(spec: RunSpec) -> list:
+    bind = "127.0.0.1:" if spec.web_local_only else ""
     args = [
         spec.runtime, "run", "-d",
         "--name", spec.name,
         "--hostname", spec.hostname,
-        "-p", f"{spec.http_port}:{spec.container_http_port}",
-        "-p", f"{spec.https_port}:5667",
+        "-p", f"{bind}{spec.http_port}:{spec.container_http_port}",
+        "-p", f"{bind}{spec.https_port}:5667",
     ]
     # --systemd is a Podman flag.  Docker rejects it outright; Docker users
     # need the systemd stop signal instead, and rootless Docker systemd
@@ -190,6 +192,10 @@ def seed_volume(runtime: str, image: str, container_dir: str, host_dir: str,
         'if [ -z "$(ls -A /seed-target 2>/dev/null)" ]; then '
         f'cp -a {shlex.quote(container_dir)}/. /seed-target/; fi'
     )
+    # fnOS 1.2.1202 creates the app root on first installation. An empty
+    # bind mount is sufficient if this optional seed is absent in the ISO.
+    if container_dir == "/usr/local/apps":
+        script = 'if [ ! -e /usr/local/apps ] && [ ! -L /usr/local/apps ]; then exit 0; fi; ' + script
     proc = run([
         runtime, "run", "--rm", "--network", "none",
         "--security-opt", "no-new-privileges",
