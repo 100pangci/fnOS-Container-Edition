@@ -1,10 +1,18 @@
 # fnOS-Container
 
+<a name="project-top"></a>
+
+<p align="center"><img src=".github/readme-banner.svg" width="100%" alt="Containers / Linux — Run fnOS in a container"></p>
+
+<p align="center"><a href="README.en.md">English</a> · <strong>简体中文</strong></p>
+
+<p align="center"><a href="#guide-1">当前状态</a> &nbsp; · &nbsp; <a href="#guide-3">快速开始</a> &nbsp; · &nbsp; <a href="#guide-2">系统要求</a></p>
+
 [![unit-tests](https://github.com/100pangci/fnOS-Container-Edition/actions/workflows/tests.yml/badge.svg)](https://github.com/100pangci/fnOS-Container-Edition/actions/workflows/tests.yml)
 [![License: MPL-2.0](https://img.shields.io/badge/License-MPL_2.0-brightgreen.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](pyproject.toml)
 
-[English README](README.en.md)
+
 
 在 **不使用 QEMU/KVM/VirtualBox 等虚拟机** 的前提下，把用户自行下载的官方 fnOS
 系统镜像转换成一个 OCI 容器镜像，让完整的 fnOS 用户空间在 Docker/Podman 中运行，
@@ -25,6 +33,8 @@
 > - 容器不会自动格式化磁盘、修改分区或重建 RAID；任何破坏性存储操作都不在项目的
 >   自动化范围内。
 > - 请遵守 fnOS 的许可协议与当地法律。是否允许以容器方式运行，由用户自行确认。
+
+<a name="guide-1"></a>
 
 ## 当前状态
 
@@ -55,6 +65,8 @@
 [docs/remote-mount.md](docs/remote-mount.md)；应用中心流程与字段见
 [docs/app-center.md](docs/app-center.md)。
 
+<a name="guide-2"></a>
+
 ## 系统要求
 
 - Linux 宿主，推荐 Fedora Server（SELinux Enforcing）或 Debian/Ubuntu。
@@ -63,6 +75,8 @@
 - Python 3.9+（本项目 CLI 仅使用标准库，无第三方依赖）。
 - 足够的磁盘空间：ISO 约 3 GiB，导入后的镜像与数据目录通常需要 15 GiB 以上。
 - 官方 fnOS x86_64 ISO（用户自行获取）。
+
+<a name="guide-3"></a>
 
 ## 快速开始
 
@@ -455,3 +469,7 @@ MPL-2.0 是文件级弱 copyleft：修改的 MPL 源文件需继续以 MPL-2.0 �
 
 本项目不附带任何担保；使用 fnOS 镜像、容器运行时和高风险能力产生的风险由使用者
 自行承担。
+
+---
+
+<p align="center"><a href="https://github.com/100pangci">100pangci</a> &nbsp; · &nbsp; <a href="#project-top">↑ fnOS-Container-Edition</a></p>
