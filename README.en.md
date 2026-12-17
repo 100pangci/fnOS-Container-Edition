@@ -1,10 +1,18 @@
 # fnOS-Container
 
+<a name="project-top"></a>
+
+<p align="center"><img src=".github/readme-banner.svg" width="100%" alt="Containers / Linux — Run fnOS in a container"></p>
+
+<p align="center"><strong>English</strong> · <a href="README.md">简体中文</a></p>
+
+<p align="center"><a href="#guide-1">Status</a> &nbsp; · &nbsp; <a href="#guide-3">Quick start</a> &nbsp; · &nbsp; <a href="#guide-2">Requirements</a></p>
+
 [![unit-tests](https://github.com/100pangci/fnOS-Container-Edition/actions/workflows/tests.yml/badge.svg)](https://github.com/100pangci/fnOS-Container-Edition/actions/workflows/tests.yml)
 [![License: MPL-2.0](https://img.shields.io/badge/License-MPL_2.0-brightgreen.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](pyproject.toml)
 
-[中文 README](README.md)
+
 
 Run the official fnOS userspace as an OCI container **without QEMU/KVM,
 VirtualBox or any other virtual machine**. The project converts an official
@@ -33,6 +41,8 @@ boundary.
 >   rebuilds RAID arrays. Destructive storage operations are out of scope.
 > - You are responsible for complying with the fnOS license and local law.
 >   Whether running fnOS in a container is permitted is your decision.
+
+<a name="guide-1"></a>
 
 ## Status
 
@@ -69,6 +79,8 @@ private directory with `:Z` and binds the web ports to loopback. It enables
 `auto_volume_access` to register volumes, create private user directories and
 sync application permissions to POSIX ACLs. Existing configurations default to off. See [deployment and results](docs/acceptance.md).
 
+<a name="guide-2"></a>
+
 ## Requirements
 
 - A Linux host. Fedora Server (SELinux Enforcing) or Debian/Ubuntu are
@@ -81,6 +93,8 @@ sync application permissions to POSIX ACLs. Existing configurations default to o
 - Disk space: the ISO is about 3 GiB; the imported image plus data usually
   needs 15 GiB or more.
 - An official fnOS x86_64 ISO obtained by you.
+
+<a name="guide-3"></a>
 
 ## Quick start
 
@@ -531,3 +545,7 @@ redistributing.
 
 The project comes with no warranty. You assume the risks of using fnOS images,
 container runtimes and high-risk capabilities.
+
+---
+
+<p align="center"><a href="https://github.com/100pangci">100pangci</a> &nbsp; · &nbsp; <a href="#project-top">↑ fnOS-Container-Edition</a></p>

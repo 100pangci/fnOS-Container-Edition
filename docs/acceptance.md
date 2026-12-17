@@ -81,6 +81,8 @@ podman exec fnos setfacl -m u:trim.music:r-x /vol1/1000/MusicTest
 
 Fedora 45、SELinux Enforcing、rootless Podman 6.2.1、fnOS 1.2.1202、
 XFS 目录卷。测试使用独立数据目录，未挂载任何宿主块设备。
+完整重启容器后，同步服务自动启动，缺失的测试用户目录自动补齐，音乐读写和影视只读权限仍有效。
+测试实例的 WebDAV 未配置自启，手动启动后通过下列检查。权限兼容层不会自动开启共享服务。
 
 | 项目 | 结果 |
 |---|---|
