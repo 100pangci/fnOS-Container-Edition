@@ -38,7 +38,9 @@
 
 ## 当前状态
 
-第一阶段（容器启动与 Web/账户验证）已经打通，部分能力仍在开发中：
+已从启动与 Web 登录验证推进到可写目录卷、用户隔离和原生应用的实际运行。
+最新验收（2026-12-17）：**fnOS 1.2.1202 / Fedora 45 / rootless Podman 6.2.1 / SELinux Enforcing / XFS 目录卷**，未挂载宿主块设备。
+项目仍处于实验阶段，请使用独立目录测试并备份重要数据。
 
 | 能力 | 状态 |
 |---|---|
@@ -54,13 +56,15 @@
 | 文件管理器上传 | 已验证网页拖拽、下载比对及签名上传 SHA-256 校验 |
 | 存储元数据 | 桥默认开启，按目录所在文件系统报告容量。可写目录卷需要单独配置，不支持原生磁盘管理 |
 | 远程挂载（WebDAV 客户端） | 已验证（opt-in FUSE；挂载、读取、写入成功） |
-| SMB / NFS / WebDAV 共享导出 | 容器内 SMB 认证读写、删除通过。WebDAV 列目录、建目录、读写和删除通过。NFS 未启用 |
+| SMB / WebDAV 共享导出 | 容器内 SMB 认证读写、删除通过；WebDAV 列目录、建目录、读写、删除及只读保护通过。尚未发布共享端口或验证局域网客户端 |
+| NFS 共享 | 未启用、未验证 |
 | 应用中心安装 FPK | 已验证（官方商店应用经 REST 下载、安装、启动、停止；`install_type=root` 装入 `/usr/local/apps`，`persist_apps` 持久化。卷安装型应用与 Web UI 点击流程待验证） |
 | 飞牛音乐、相册、影视 | 已验证音乐扫描和播放、相册上传和缩略图、影视扫描和原画播放，详见[验收记录](docs/acceptance.md) |
-| 嵌套 Docker | 第一阶段禁用 |
+| 自动卷登记与应用 ACL 同步 | 已验证，完整重启后自动补齐缺失用户目录，音乐读写与影视只读权限仍有效 |
+| 嵌套 Docker / Docker Compose | 禁用 / 未验证 |
 | 内核/引导升级 | 不支持（共享宿主内核） |
 
-详细分析见 [docs/architecture.md](docs/architecture.md) 与
+完整验收结果与部署方式见 [docs/acceptance.md](docs/acceptance.md)。详细分析见 [docs/architecture.md](docs/architecture.md) 与
 [docs/dependency-analysis.md](docs/dependency-analysis.md)；远程挂载配置见
 [docs/remote-mount.md](docs/remote-mount.md)；应用中心流程与字段见
 [docs/app-center.md](docs/app-center.md)。
@@ -73,6 +77,7 @@
 - Podman（优先）或 Docker；Podman 需要 cgroup v2。
 - Rootless Podman 需要 `/etc/subuid`、`/etc/subgid` 中为当前用户配置从属 UID/GID。
 - Python 3.9+（本项目 CLI 仅使用标准库，无第三方依赖）。
+- 可写目录卷/卷语义兼容层需要宿主 C 编译工具链（`cc`、GCC 或 Clang、开发头文件），生成的共享库须与容器 libc 兼容。普通 Web 桌面模式不需要编译。
 - 足够的磁盘空间：ISO 约 3 GiB，导入后的镜像与数据目录通常需要 15 GiB 以上。
 - 官方 fnOS x86_64 ISO（用户自行获取）。
 
@@ -80,59 +85,55 @@
 
 ## 快速开始
 
-以下命令在仓库根目录执行。先确认镜像路径：
+自行从官方渠道下载 fnOS x86_64 ISO（最近验收版本为 1.2.1202），安装 Python 3、Podman 以及 C 编译工具链后，克隆本仓库：
 
 ```bash
-./fnos-container inspect /path/to/fnos_Mainland-PE_x86_1.2.1000_3039.iso
+git clone https://github.com/100pangci/fnOS-Container-Edition.git
+cd fnOS-Container-Edition
 ```
 
-分析 RootFS 载荷（会流式读取 `trimfs.tgz`，不修改 ISO）：
+**推荐：新建带可写目录卷的本机测试实例。** 将 ISO 路径替换为实际文件，卷目录必须不存在或为空，且不能与持久化目录、配置文件或其他容器共享。
 
 ```bash
-./fnos-container inspect /path/to/fnos.iso --rootfs --json
-```
-
-构建 OCI 镜像。构建过程在本地完成，不会把任何 fnOS 文件写入仓库：
-
-```bash
-./fnos-container build /path/to/fnos.iso \
-  --tag localhost/fnos-rootfs:1.2.1000 \
-  --workdir /var/tmp/fnos-build
-```
-
-初始化本地配置（默认写入 `~/.config/fnos-container/config.json`）：
-
-```bash
-./fnos-container init --image localhost/fnos-rootfs:1.2.1000
-```
-
-启动容器：
-
-```bash
+./fnos-container build /path/to/fnos.iso --tag localhost/fnos-rootfs:1.2.1202
+./fnos-container init --image localhost/fnos-rootfs:1.2.1202 \
+  --local-volume "$HOME/.local/share/fnos-test-vol1"
 ./fnos-container start --wait 120
 ```
 
-然后打开：
+打开 **http://127.0.0.1:5666/**，首次进入初始化页面创建超级管理员，随后登录 Web 桌面。
+新建目录卷配置会自动启用存储桥、卷语义兼容层及 `auto_volume_access`，登记 `/vol1`、
+创建用户私有目录并同步应用授权。请为用户选择不限额；有限容量配额尚不支持。
+配置默认保存于 `~/.config/fnos-container/config.json`，持久化目录位于配置旁的
+`config-data`。此模式仅绑定本机 Web 端口；如需局域网访问，可修改
+`web_local_only` 并重建容器，注意访问控制及防火墙。SELinux 私有标签（`:Z`）会
+递归修改专用目录标签。
 
-- HTTP: `http://127.0.0.1:5666/`
-- HTTPS: `https://127.0.0.1:5667/`（自签名证书，浏览器需手动信任）
+已有实例不要重复运行 `init --local-volume`。请先备份数据，按
+[部署与验收说明](docs/acceptance.md) 配置和启用目录卷。
+只想试用 Web 桌面而不创建可写卷时，可以省略 `--local-volume`；普通初始化默认
+不启用自动卷访问，Web 端口默认不限制到回环地址。
 
-首次访问会进入 `/system` 初始化页面，创建超级管理员账户。之后可在登录页使用该
-账户进入桌面。
+可选的 ISO 检查和部署自检：
 
-### 可写目录卷
+```bash
+./fnos-container inspect /path/to/fnos.iso
+./fnos-container inspect /path/to/fnos.iso --rootfs --json
+./fnos-container doctor
+./fnos-container status
+```
 
-新部署使用 `init --local-volume <独立空目录>` 会开启 `auto_volume_access`，
-自动登记卷、创建用户私有目录，并将应用目录授权同步到 POSIX ACL。旧配置默认关闭。请先阅读[部署和验收说明](docs/acceptance.md)。
+HTTPS `https://127.0.0.1:5667/` 使用自签名证书，且直连 nginx、不经过存储桥。
+当前推荐通过 HTTP 端口进行本机功能验收。
 
-### 存储元数据模拟（默认启用）
+### 存储元数据桥（默认启用）
 
-阶段 A 的系统状态与只读虚拟卷元数据由容器内的
+系统状态与目录卷元数据由容器内的
 `fnos-storage-simulation.service` 提供，默认随 `start` 自动部署：
 
 - 容器的 HTTP 端口（5668）发布到宿主 `http_port`（默认 5666），桥再转发到
   容器内 nginx 的 5666；
-- 虚拟卷元数据默认启用，无需任何额外参数；
+- 默认启用元数据桥；未配置可写卷时只提供虚拟卷元数据，配置目录卷后按实际文件系统报告容量；
 - 服务由容器内 systemd 管理，`status` 会显示服务与端口发布状态。
 
 访问 `http://127.0.0.1:5666/` 即经过模拟：设置页“设备信息”不再白屏，存储页
@@ -141,18 +142,10 @@ nginx，不经过模拟。
 
 修改 `storage_simulation`、`simulation_port` 或 `simulation_volume_mount`
 后，需要 `start --replace` 重建容器；`restart` 检测到端口映射不一致时会
-提示。独立调试仍可手动启动桥（不安装服务）：
-
-```bash
-podman exec fnos sh -lc \
-  'mkdir -p /vol1 && printf "bridge read-only volume\n" > /vol1/README.txt'
-
-./fnos-container bridge --upstream-port 5666
-```
+提示。独立调试桥（不安装服务）的使用方法见 [docs/bridge.md](docs/bridge.md)。
 
 手动桥默认也启用虚拟卷；只想使用系统状态补齐时加 `--no-virtual-volume`，
-然后访问 `http://127.0.0.1:5668/`。该模式只修复元数据，文件管理器、应用安装
-等仍未打通。边界与扩展方式见 [docs/bridge.md](docs/bridge.md)。
+然后访问 `http://127.0.0.1:5668/`。独立的桥不会创建可写卷或用户目录；实际文件操作需要配置目录卷及卷语义兼容层。边界与扩展方式见 [docs/bridge.md](docs/bridge.md)。
 
 ## CLI 命令
 
@@ -169,7 +162,8 @@ podman exec fnos sh -lc \
 | `sync-access` | 按配置启停用户目录与应用 ACL 自动同步 |
 | `prepare-volume` | 登记指定卷并为已有用户创建私有目录 |
 | `doctor` | 检查运行时、读写模式、SELinux 标签、原生卷记录、兼容层及上传服务 |
-| `bridge` | 手动调试兼容桥：模拟系统状态与只读虚拟卷元数据（虚拟卷默认启用，`--no-virtual-volume` 关闭；托管模式由 `start` 自动部署） |
+| `bridge` | 手动调试系统状态与卷元数据桥；支持 `--volumes-file` 指定目录卷，托管模式由 `start` 自动部署 |
+| `compat` | 手动构建、安装、卸载和检查卷语义/权限兼容库 |
 
 查看完整参数：
 
@@ -192,9 +186,9 @@ fnOS 登录使用 WebSocket + RSA/AES 信封 + HMAC 签名。仓库内置只依�
 ```bash
 PYTHONPATH=src python3 -m fnos_client --url http://127.0.0.1:5666 probe
 FNOS_PASSWORD='***' PYTHONPATH=src python3 -m fnos_client \
-  --url http://127.0.0.1:5666 --user ywpc login
+  --url http://127.0.0.1:5666 --user your-user login
 PYTHONPATH=src python3 -m fnos_client \
-  --url http://127.0.0.1:5666 --user ywpc --password-file /run/secrets/fnos \
+  --url http://127.0.0.1:5666 --user your-user --password-file /run/secrets/fnos \
   rpc stor.listStor
 ```
 
@@ -204,13 +198,13 @@ PYTHONPATH=src python3 -m fnos_client \
 
 ## 配置
 
-配置文件示例见 [examples/config.json](examples/config.json)，默认位置为
+以下为普通初始化的配置示例（不含可写卷）。完整模板见 [examples/config.json](examples/config.json)，默认位置为
 `~/.config/fnos-container/config.json`：
 
 ```json
 {
   "version": 1,
-  "image": "localhost/fnos-rootfs:1.2.1000",
+  "image": "localhost/fnos-rootfs:1.2.1202",
   "container_name": "fnos",
   "hostname": "fnos",
   "http_port": 5666,
@@ -233,6 +227,7 @@ PYTHONPATH=src python3 -m fnos_client \
   "volumes": [],
   "ulimit_core_zero": true,
   "media_mounts": [],
+  "auto_volume_access": false,
   "volume_semantics": false,
   "storage_mode": "none",
   "loop_device": "",
@@ -244,15 +239,19 @@ PYTHONPATH=src python3 -m fnos_client \
 - `data_dir` 下会持久化 PostgreSQL、`/usr/trim/etc`、`/usr/trim/var`、日志等目录。
 - `persist_apps` 默认为 true，把 `/usr/local/apps` 映射到 `data_dir/apps`。应用中心
   的“系统分区”安装（`install_type=root`）会把应用与数据放在这里；不持久化时，
-  应用只存在于容器可写层，`--replace`/重建镜像后会丢失。首次启动且宿主目录为空时，
+  应用只存在于容器可写层，`--replace`/重建镜像后会丢失。应用目录持久化不等于已验证重建后应用账号恢复。
+  首次启动且宿主目录为空时，
   会先从镜像拷贝一份 `/usr/local/apps` 骨架。
 - `storage_simulation` 默认为 true。`start` 会把宿主 `http_port` 发布到容器内
   桥的 `simulation_port`（默认 5668），并部署
   `fnos-storage-simulation.service`；桥只改写存储/系统 JSON-RPC 元数据。
   `simulation_volume_mount` 默认为 `/vol1`，必须是 `/volN`。修改这些字段后需
   `start --replace`。
-- `media_mounts` 用于把宿主目录 bind mount 到容器路径，例如
-  `"/srv/media:/vol01"`。当前阶段这只是一个显式挂载点，fnOS 的卷注册流程尚未完成。
+- `volumes` 用于显式配置目录卷。新实例推荐 `init --local-volume DIR`；已有实例按
+  [部署与验收说明](docs/acceptance.md) 配置。`auto_volume_access` 默认 false，新建目录卷模式
+  自动开启；它要求可写卷、`volume_semantics`、`storage_simulation` 及 `persist_trim_etc`，
+  定期登记卷、创建用户私有目录、同步应用 ACL。停用前请按指南撤销同步授权。
+- `media_mounts` 是旧式 bind mount，仅挂载目录并不会完成原生卷登记。
 - `volume_semantics` 默认为 false。设为 true 时，`start`/`restart` 会向容器内的
   `trim_main.service`、`trim_upload.service`、`finder_service.service`、
   `filestor_service.service` 注入 `volume_semantics.so` 与 `perm_access.so`
@@ -311,7 +310,7 @@ PYTHONPATH=src python3 -m fnos_client \
 - 不伪造许可证、登录或授权状态；
 - 不承诺真实块 I/O、`trimafs`/`/fs` 语义、卷安装型应用或相册/影视可用。
 
-阶段 A 只读元数据 PoC 由默认启用的 `fnos_bridge` 回环代理实现，由 `start`
+当前元数据桥由默认启用的 `fnos_bridge` 回环代理实现，由 `start`
 部署为容器内 systemd 服务；它只改写 JSON-RPC 元数据，不进入 `/sys`、不创建
 块设备、不增加容器 capability。上述块设备级模拟仍默认关闭且未实现。运行方式
 与 Provider 扩展说明见 [docs/bridge.md](docs/bridge.md)，安全边界、失败条件和
@@ -352,6 +351,7 @@ src/fnos_container/
   simulation.py                 # 容器内存储模拟服务的安装/状态/卸载
   volume_compat.py              # 卷语义 shim 构建、注入与状态
   perm_compat.py                # 权限 shim 构建、注入与状态
+  access_service.py             # 自动卷登记和用户/应用权限同步服务管理
   cli.py                        # 命令行入口
 src/fnos_bridge/
   protocol.py                   # HTTP/WebSocket 帧与 RPC 解析
@@ -390,16 +390,16 @@ python3 -m unittest discover -s tests -v
 
 测试不依赖官方 ISO：ISO 解析测试使用合成的目录记录，配置/运行时测试使用纯数据，
 登录协议测试使用仓库内模拟的 fnOS WebSocket 服务器（RSA/AES/HMAC 全流程）。
-当前仓库共有 **78 个单元测试**（含兼容桥协议、Provider、代理辅助函数、登录客户端、应用中心 REST 客户端、模拟服务单元与回环探测）。
+测试覆盖兼容桥协议、Provider、代理辅助函数、登录客户端、应用中心 REST 客户端、模拟服务及目录卷访问等功能；实际运行验收见 [docs/acceptance.md](docs/acceptance.md)。
 
-真实登录测试默认跳过，设置环境变量后才会连接正在运行的容器：
+真实运行测试默认跳过，设置环境变量后才会连接正在运行的容器：
 
 ```bash
-FNOS_URL=http://127.0.0.1:5666 FNOS_USER=ywpc FNOS_PASSWORD='***' \
+FNOS_URL=http://127.0.0.1:5666 FNOS_USER=your-user FNOS_PASSWORD='***' \
   python3 -m unittest tests.test_live_login -v
 
 # 应用中心只读检查（商店与已安装列表）
-FNOS_LIVE_APPCENTER=1 FNOS_URL=http://127.0.0.1:5666 FNOS_USER=ywpc FNOS_PASSWORD='***' \
+FNOS_LIVE_APPCENTER=1 FNOS_URL=http://127.0.0.1:5666 FNOS_USER=your-user FNOS_PASSWORD='***' \
   python3 -m unittest tests.test_live_appcenter -v
 ```
 
@@ -417,41 +417,34 @@ GitHub Actions 也会在 Debian 12、Ubuntu 24.04、Fedora 上运行同一组测
 
 ## 已知限制
 
-- 共享宿主内核意味着 fnOS 的内核模块、内核升级、硬件管理能力不可用。
-- `trimafs` 缺失导致 `/fs` 聚合视图不可用；目录绑定和诊断性兼容探针都未形成替代方案，探针已停止作为功能实现。
-- fnOS 1.2.1000 没有官方目录型存储接口：`stor.create` 只接受磁盘/RAID，远程
-  驱动没有 `local`。仅把宿主目录 bind mount 到 `/vol01` 不会被识别为卷；
-  不经过模拟桥时，`mount` 元数据写入后仍显示为“已移除”，因为本地卷校验依赖
-  LVM/dm 块设备。默认元数据桥只改变前端展示，不改变这一真实后端判定。
-- `src/compat/storage_compat.c` 仅在一次性实例中用于诊断，已验证单靠拦截
-  `is_trim_storage` 不能形成正常卷：fnOS 的卷列表来自 `/sys/block` 块设备枚举，
-  实际判定参数是 `nvme0n1`、`zram0` 等设备名。该探针不会进入默认构建，也不
-  作为生产兼容层。
-- 默认部署仍不伪造块设备，也未找到可用的 rootless 本地卷方案。宿主及受限 rootful
-  容器的只读 loop 访问已通过，但 fnOS 原生识别、卷创建和 LVM 尚未验证；
-  device-mapper 是宿主全局资源，rootful loop 不能保证所有操作都局限于专用镜像，
-  因此不作为默认部署。
-- 项目默认启用元数据模拟桥，通过容器内回环 HTTP/WebSocket 代理合成或改写
-  JSON-RPC 元数据。阶段 A 已验证：系统设置完整加载，桌面与存储页不再显示
-  “已移除”，只读 `/vol1` 可见。桥只模拟元数据，不模拟 `/sys/block`、不创建
-  块设备、不执行挂载或 LVM，也不能作为生产存储或文件管理/卷安装的承诺；
-  实现与限制见 [docs/bridge.md](docs/bridge.md)，安全边界见
-  [docs/virtual-volume.md](docs/virtual-volume.md)。
-- 当前本地卷只完成只读元数据 PoC。文件管理器进一步调用 `file.lsDir`、`file.ls`
-  等后端接口，仍返回“无可用存储空间”；卷安装型应用与飞牛相册/影视因此未验证
-  （系统分区型应用的 REST 安装流程已验证，见 [docs/app-center.md](docs/app-center.md)）。
-  现有实验尚未找到同时满足共享宿主内核与存储隔离要求的完整方案，但不能据此
-  认定所有容器化路径均不可行；`/fs` 聚合视图仍需单独解决。
-- 远程挂载使用 rclone/FUSE。rootless 容器需要显式启用 `fuse_remote_mount`，
-  由 CLI 传入 `/dev/fuse` 和 `CAP_SYS_ADMIN`；WebDAV 读写已验证，SMB/FTP/SFTP/NFS
-  远程挂载尚未逐一验证。
-- 文件管理器目前仍显示“未创建存储空间”，即使兼容桥已让设置页显示虚拟卷；
-  远程挂载类别可以使用。
-- 应用中心的 REST 安装流程已验证：官方 `install_type=root` 应用可下载、安装、
-  启动、停止和卸载；Web UI 点击安装、卷安装型应用、远程挂载作为安装卷尚未验证。
-  相册、影视等依赖存储与缩略图的功能同样未验证。
-- 容器内的“运行时间”等系统信息可能显示宿主数据（共享 `/proc`）。
-- 自签名 HTTPS 证书需要手动信任；生产部署建议由反向代理终止 TLS。
+- 共享宿主内核：不支持 fnOS 私有内核模块、系统内核/引导升级及原生硬件管理。`trimafs`
+  的 `/fs` 聚合视图仍不可用；原生磁盘、RAID、LVM 管理和块设备级模拟未实现。
+- **目录卷不是原生块设备卷。** 已验证的方案是将宿主专用目录绑定为 `/vol1`，
+  通过元数据桥、卷登记及用户态兼容层实现文件管理、回收站和 ACL；仅 bind mount
+  或只启用元数据桥不足以获得完整功能。不要在存储管理页面格式化或修复目录卷。
+  有限容量配额未实现；本次 XFS 验收使用不限额。
+- 目录与应用 ACL 同步不会递归改写文件权限；已有手工 ACL、目录身份变化或组权限可能
+  影响授权结果。移动或删除授权目录前先撤权并确认同步完成，参见
+  [docs/acceptance.md](docs/acceptance.md)。
+- 已验证系统分区型 FPK 的 REST 安装流程及飞牛音乐、相册、影视的指定功能；
+  卷安装型 FPK、Web UI 点击安装、应用升级、远程挂载作为安装卷及硬件转码尚未验证。
+  完整重启持久化已验证，重建容器后的应用账号恢复仍待验证。
+- SMB、WebDAV 共享导出仅在容器内完成认证读写及删除测试；尚未验证共享端口发布、
+  局域网客户端访问或 NFS。共享服务需要单独启用，权限兼容层不会自动启动它们。
+- 远程挂载需要显式启用 `fuse_remote_mount`（`/dev/fuse` 和高风险 `CAP_SYS_ADMIN`）。
+  已验证 WebDAV 客户端读写，其他远程协议尚未逐一验收；参见
+  [docs/remote-mount.md](docs/remote-mount.md)。
+- 嵌套 Docker 默认禁用，Docker Compose 未验证。实验性 rootful loop 只验证了只读设备访问，
+  原生卷创建及 LVM 未验证，不属于推荐部署。
+- 系统运行时间等信息可能反映宿主状态（共享 `/proc`）；HTTPS 5667 直连 nginx，
+  不经过存储桥。自签名证书需手动信任，如需对外提供服务请配置适当的 TLS 和访问控制。
+- 跨发行版测试仅覆盖 CLI/配置等单元测试，实际 fnOS 运行验收目前在 Fedora + rootless
+  Podman 上完成，其他宿主、文件系统及 Docker 运行环境仍需社区验证。
+
+早期只读卷、块设备诊断探针等实验历史与技术细节保留在
+[架构](docs/architecture.md)、[依赖分析](docs/dependency-analysis.md)、
+[虚拟卷](docs/virtual-volume.md) 和 [存储桥](docs/bridge.md) 文档中。
+当前部署以 [最新验收记录](docs/acceptance.md) 为准。
 
 ## 安全报告
 
