@@ -131,6 +131,29 @@ FNOS_URL=http://127.0.0.1:5666 FNOS_USER=ywpc FNOS_PASSWORD='***' \
 
 如果使用 pytest，可把同样的环境变量传给 `pytest tests/test_live_login.py`。
 
+## 飞牛账号与 FN Connect
+
+本地管理员用于进入桌面，飞牛云端账号用于绑定设备和使用 FN Connect。两者的[用途不同](https://help.fnnas.com/articles/v1/contact/account-diff)。
+
+1. 在运行容器的电脑上打开 `http://localhost:5666/`，端口以 `status` 显示的为准。HTTP 入口默认经过兼容桥，HTTPS 直连 nginx。
+   若从另一台机器访问，`localhost` 指向浏览器所在的机器，请使用已配置的可信访问地址。
+2. 登录本地管理员，打开 **系统设置 → 登录**，允许弹窗。只在官方 HTTPS 账号页面输入云端凭据，保留原桌面窗口。
+3. 绑定成功后再进入 **系统设置 → 远程访问 → FN Connect**。开启远程访问会改变设备的可访问范围，测试实例用完后请关闭远程访问并解除绑定。
+
+在 fnOS 1.2.1202 和 Chromium 上，从 `127.0.0.1` 打开桌面时，官方登录页的 301 跳转把 `nasURL` 的主机名改成了
+`localhost`。弹窗使用 `postMessage` 回传，浏览器要求协议、主机名和端口全部匹配。在这两个地址上做对照，
+只有从 `localhost` 打开的桌面收到了测试消息。2026-12-22 使用该入口手动复测，飞牛账号登录成功。
+切换入口需要重新登录本地账号，无需改端口、重建容器或清除数据。
+
+下面的可选测试使用独立的 Chromium 会话和未绑定的本地管理员。安装 Python `playwright` 和 Chromium，
+按上文设置本地 `FNOS_USER`、`FNOS_PASSWORD`。测试会打开官方登录页并用无凭据的测试消息验证回传，
+不提交云端账号、不绑定设备、不启用 FN Connect。FN ID 注册和外网访问需要单独验证。
+
+```bash
+FNOS_URL=http://localhost:5666 FNOS_LIVE_CLOUD_LOGIN=1 \
+  python3 -m unittest discover -s tests -p test_live_cloud_login.py -v
+```
+
 ## 验证记录
 
 2026-12-09，Fedora 45 + rootless Podman + SELinux Enforcing，

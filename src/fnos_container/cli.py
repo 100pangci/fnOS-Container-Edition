@@ -627,6 +627,13 @@ def _check_accounts(cfg, runtime):
                input_text=script, check=False)
 
 
+def _browser_url(cfg):
+    # The account login redirect normalizes 127.0.0.1 to localhost in nasURL.
+    # The popup's postMessage target must match the opener's exact origin.
+    # Keep the numeric loopback for port publishing and readiness probes.
+    return f"http://localhost:{cfg.http_port}/"
+
+
 def _wait_ready(cfg, runtime, seconds, *, check_services=False):
     url = f"http://127.0.0.1:{cfg.http_port}/"
     deadline = time.monotonic() + seconds
@@ -647,7 +654,7 @@ def _wait_ready(cfg, runtime, seconds, *, check_services=False):
             ready = run([runtime, 'exec', cfg.container_name, 'timeout', '5', 'sh', '-ec', '\n'.join(checks)],
                         check=False).returncode == 0
         if ready:
-            print(f"Web 已就绪: {url}")
+            print(f"Web 已就绪: {_browser_url(cfg)}")
             return True
         time.sleep(min(2, max(0, deadline - time.monotonic())))
     return False
@@ -794,6 +801,8 @@ def _launch(cfg, runtime, cmd, original, layer, wait, scratch):
                 eprint(f'警告：{wait} 秒内 Web 未就绪，请检查 `{PROG} logs`')
                 return 6
             raise RuntimeError(f'{wait or 120} 秒内 Web 或关键服务未就绪')
+        if not guarded and not wait:
+            print(f"本机 Web 入口: {_browser_url(cfg)}")
     except (Exception, KeyboardInterrupt) as exc:
         eprint(f"错误：新容器启动失败：{exc}")
         # Never remove an unrelated container that won a race for this name.
@@ -1011,6 +1020,7 @@ def cmd_restart(args) -> int:
             eprint(f"警告：卸载卷语义兼容层失败：{exc}")
     if cfg.auto_volume_access:
         access_service.configure(cfg.container_name, runtime, True)
+    print(f"本机 Web 入口: {_browser_url(cfg)}")
     return 0
 
 
@@ -1082,8 +1092,9 @@ def cmd_status(args) -> int:
     print(f"容器: {cfg.container_name}  状态: {state['status']}")
     if state.get("pid"):
         print(f"PID: {state['pid']}")
-    print(f"Web: http://127.0.0.1:{cfg.http_port}/  ({web})")
-    print(f"HTTPS: https://127.0.0.1:{cfg.https_port}/")
+    print(f"Web: {_browser_url(cfg)}  ({web})")
+    print(f"HTTPS: https://localhost:{cfg.https_port}/")
+    print("本机登录飞牛账号时请用上面的 HTTP 入口，保留 localhost 以接收登录弹窗的回传。")
     if volumes.get("error"):
         print(f"目录卷配置: 无效 ({volumes['error']})")
     elif volumes["configured"]:

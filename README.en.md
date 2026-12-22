@@ -136,7 +136,7 @@ and other containers.
 ./fnos-container start --wait 120
 ```
 
-Open **http://127.0.0.1:5666/**, create the super-administrator account on the
+Open **http://localhost:5666/**, create the super-administrator account on the
 initialization page, then log in to the web desktop.
 The new directory-volume configuration enables the storage bridge, volume
 semantics and `auto_volume_access` to register `/vol1`, create private user
@@ -147,6 +147,11 @@ data is in the adjacent `config-data` directory. This mode binds the web
 ports to localhost. For LAN access, change `web_local_only` and recreate the
 container, taking account of access control and firewall rules. SELinux private
 labels (`:Z`) recursively relabel the dedicated directories.
+
+**Use `localhost` for local fnOS cloud sign-in.** The official login redirect can
+change `127.0.0.1` to `localhost` in the callback URL. Browsers then drop the
+message sent back to the original window. Reopen the desktop at `localhost` and
+sign in again before configuring FN Connect. See [test scope](docs/testing.md#飞牛账号与-fn-connect).
 
 Do not repeat `init --local-volume` for an existing instance. Back up your
 data and follow the [deployment and acceptance guide](docs/acceptance.md)
@@ -164,7 +169,7 @@ Optional ISO inspection and deployment diagnostics:
 ./fnos-container status
 ```
 
-HTTPS at `https://127.0.0.1:5667/` uses a self-signed certificate and connects
+HTTPS at `https://localhost:5667/` uses a self-signed certificate and connects
 directly to nginx, bypassing the storage bridge. Use the HTTP port for local
 functional acceptance testing.
 
@@ -188,7 +193,7 @@ it automatically:
 - the service is managed by systemd inside the container; `status` reports
   the service and port mapping.
 
-Opening `http://127.0.0.1:5666/` therefore goes through the simulation: the
+Opening `http://localhost:5666/` therefore goes through the simulation: the
 device-information page no longer renders blank, the storage page no longer
 shows `/vol1` as “removed”, and System Settings no longer reports a network
 error. HTTPS 5667 connects straight to nginx and bypasses the simulation.
@@ -200,7 +205,7 @@ mismatched port mapping. For standalone debugging (without installing a service)
 
 The standalone bridge also enables the virtual volume by default; pass
 `--no-virtual-volume` to keep only the system-status providers, then open
-`http://127.0.0.1:5668/`. The standalone bridge only supplies metadata and does not create writable volumes
+`http://localhost:5668/`. The standalone bridge only supplies metadata and does not create writable volumes
 or user directories; real file operations require the directory-volume and volume-semantics configuration. See
 [docs/bridge.md](docs/bridge.md) for the boundaries and extension model.
 

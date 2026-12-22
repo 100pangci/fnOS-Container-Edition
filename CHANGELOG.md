@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+- 将 CLI 提示的本机浏览器入口改为 `localhost`，避免飞牛账号登录弹窗回传地址与桌面来源不一致。
+  端口绑定保持不变。新增[登录弹窗回归测试](docs/testing.md#飞牛账号与-fn-connect)。
 - 本机 Podman 的 `start --replace` 先保留原容器，并在首次启动新容器前恢复账户和应用元数据。
   就绪检查失败时恢复原容器名称及先前运行状态。`doctor` 新增用户和应用账号检查。
 - 新增 `backup`、`restore`、`upgrade`、`rollback`，支持冷备份校验、独立目录恢复和升级副本切换。

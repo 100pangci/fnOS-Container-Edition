@@ -162,7 +162,7 @@ Number.isInteger(storId) && storId > 0 && mountpoint === `/vol${storId}`
    运行，并只保留 `--allow-non-loopback` 这一个放宽项；
 4. 轮询 systemd，确认服务 `active` 后才返回成功。
 
-因此直接打开 `http://127.0.0.1:5666/` 就是桥接后的前端。`status` 会显示
+因此直接打开 `http://localhost:5666/` 就是桥接后的前端。`status` 会显示
 服务的 active 状态与实际发布的容器端口；若端口仍直连 nginx，会明确警告
 “模拟未生效，请 `start --replace`”。HTTPS 5667 不经过桥。
 
@@ -198,7 +198,7 @@ podman exec fnos sh -lc \
   --volume-size 8589934592
 ```
 
-然后打开 `http://127.0.0.1:5668/`。此时直接访问 5666 仍是未修改的 fnOS。
+然后打开 `http://localhost:5668/`。此时直接访问 5666 仍是未修改的 fnOS。
 
 手动模式参数：
 

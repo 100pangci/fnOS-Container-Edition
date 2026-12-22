@@ -103,13 +103,17 @@ cd fnOS-Container-Edition
 ./fnos-container start --wait 120
 ```
 
-打开 **http://127.0.0.1:5666/**，首次进入初始化页面创建超级管理员，随后登录 Web 桌面。
+打开 **http://localhost:5666/**，首次进入初始化页面创建超级管理员，随后登录 Web 桌面。
 新建目录卷配置会自动启用存储桥、卷语义兼容层及 `auto_volume_access`，登记 `/vol1`、
 创建用户私有目录并同步应用授权。请为用户选择不限额；有限容量配额尚不支持。
 配置默认保存于 `~/.config/fnos-container/config.json`，持久化目录位于配置旁的
 `config-data`。此模式仅绑定本机 Web 端口；如需局域网访问，可修改
 `web_local_only` 并重建容器，注意访问控制及防火墙。SELinux 私有标签（`:Z`）会
 递归修改专用目录标签。
+
+**本机登录飞牛账号时请保留 `localhost`。** 官方账号页可能把回传地址中的 `127.0.0.1`
+改为 `localhost`，导致浏览器丢弃发给原窗口的登录结果。已有实例换入口重新登录即可。
+请先在系统设置中绑定飞牛账号，再按需配置 FN Connect。见[登录排查和测试范围](docs/testing.md#飞牛账号与-fn-connect)。
 
 已有实例不要重复运行 `init --local-volume`。请先备份数据，按
 [部署与验收说明](docs/acceptance.md) 配置和启用目录卷。
@@ -127,7 +131,7 @@ cd fnOS-Container-Edition
 ./fnos-container status
 ```
 
-HTTPS `https://127.0.0.1:5667/` 使用自签名证书，且直连 nginx、不经过存储桥。
+HTTPS `https://localhost:5667/` 使用自签名证书，且直连 nginx、不经过存储桥。
 当前推荐通过 HTTP 端口进行本机功能验收。
 
 ### 重建或升级前
@@ -145,7 +149,7 @@ HTTPS `https://127.0.0.1:5667/` 使用自签名证书，且直连 nginx、不经
 - 默认启用元数据桥；未配置可写卷时只提供虚拟卷元数据，配置目录卷后按实际文件系统报告容量；
 - 服务由容器内 systemd 管理，`status` 会显示服务与端口发布状态。
 
-访问 `http://127.0.0.1:5666/` 即经过模拟：设置页“设备信息”不再白屏，存储页
+访问 `http://localhost:5666/` 即经过模拟：设置页“设备信息”不再白屏，存储页
 不再把 `/vol1` 显示为“已移除”，系统设置不再报“网络异常”。HTTPS 5667 直连
 nginx，不经过模拟。
 
@@ -154,7 +158,7 @@ nginx，不经过模拟。
 提示。独立调试桥（不安装服务）的使用方法见 [docs/bridge.md](docs/bridge.md)。
 
 手动桥默认也启用虚拟卷；只想使用系统状态补齐时加 `--no-virtual-volume`，
-然后访问 `http://127.0.0.1:5668/`。独立的桥不会创建可写卷或用户目录；实际文件操作需要配置目录卷及卷语义兼容层。边界与扩展方式见 [docs/bridge.md](docs/bridge.md)。
+然后访问 `http://localhost:5668/`。独立的桥不会创建可写卷或用户目录；实际文件操作需要配置目录卷及卷语义兼容层。边界与扩展方式见 [docs/bridge.md](docs/bridge.md)。
 
 ## CLI 命令
 

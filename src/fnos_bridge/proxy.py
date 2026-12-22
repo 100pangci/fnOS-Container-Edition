@@ -338,8 +338,9 @@ class BridgeProxy:
             self._handle_client, self.listen_host, self.listen_port, limit=128 * 1024
         )
         addrs = ", ".join(str(sock.getsockname()[:2]) for sock in (self._server.sockets or []))
+        browser_host = "localhost" if self.listen_host == "127.0.0.1" else self.listen_host
         print(
-            f"fnOS Bridge 已启动：http://{_netloc(self.listen_host, self.listen_port)}/ "
+            f"fnOS Bridge 已启动：http://{_netloc(browser_host, self.listen_port)}/ "
             f"-> http://{self._upstream_host_header()}/  ({addrs})"
         )
         if self.state.virtual_volume:

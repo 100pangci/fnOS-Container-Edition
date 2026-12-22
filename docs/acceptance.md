@@ -16,7 +16,7 @@ cfg="$HOME/.config/fnos-test/config.json"
 ./fnos-container start --config "$cfg" --wait 120
 ```
 
-打开 http://127.0.0.1:5666/ 创建管理员。新配置的 `auto_volume_access` 已开启。
+打开 http://localhost:5666/ 创建管理员。[登录飞牛账号](testing.md#飞牛账号与-fn-connect)时也请使用这个入口。新配置的 `auto_volume_access` 已开启。
 容器内的 `fnos-volume-access.service` 每 5 秒检查可写卷、用户和应用授权，
 补齐缺失的卷登记和用户私有目录（0700）。网页新建用户后检查其能否登录并上传。
 本次验证的 XFS 挂载为 `noquota`，请选不限额，兼容层不模拟有限容量配额。

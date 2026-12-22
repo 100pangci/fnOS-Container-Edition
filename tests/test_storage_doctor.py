@@ -75,6 +75,15 @@ class StorageDoctorTests(unittest.TestCase):
 
 class StartupTests(unittest.TestCase):
     @patch("builtins.print")
+    @patch.object(cli, "_open_loopback")
+    def test_browser_origin_matches_cloud_callback_without_changing_probe(self, probe, output):
+        cfg = Config(http_port=15666, https_port=15667, web_local_only=True)
+        probe.return_value.__enter__.return_value.status = 200
+        self.assertTrue(cli._wait_ready(cfg, "podman", 5))
+        self.assertEqual(probe.call_args.args[0], "http://127.0.0.1:15666/")
+        output.assert_called_once_with("Web 已就绪: http://localhost:15666/")
+
+    @patch("builtins.print")
     @patch.object(cli, "run")
     @patch.object(cli, "ensure_io_uring_profile", return_value=None)
     @patch.object(cli, "_seed_data_dirs", return_value=True)
@@ -90,6 +99,7 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(cli.cmd_start(Mock(wait=0)), 0)
         profile.assert_called_once_with("podman", cfg.data_path)
         self.assertIn("127.0.0.1:5666:5666", run.call_args.args[0])
+        output.assert_any_call("本机 Web 入口: http://localhost:5666/")
 
     @patch("builtins.print")
     @patch.object(cli, "install_perm_shim", return_value={})
