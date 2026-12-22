@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import io
 import json
 import os
@@ -13,13 +14,15 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import tarfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import __version__, config as cfgmod, access_service
+from . import __version__, config as cfgmod, access_service, recovery
+from .recovery import sha256_file as _sha256_file
 from .iso import ExtentReader, IsoError, find_entry, read_entry_bytes, sha256_extent, verify_image
 from .rootfs import (
     BuildOptions,
@@ -144,18 +147,6 @@ def cmd_inspect(args) -> int:
             print(f"归档条目: {r['entry_count']}, 解包大小: {r['unpacked_size']} 字节")
             print(f"fstab 含 trimafs: {r['fstab_has_trimafs']}")
     return 0
-
-
-def _sha256_file(path: Path) -> str:
-    import hashlib
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        while True:
-            chunk = fh.read(16 * 1024 * 1024)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def cmd_build(args) -> int:
@@ -483,18 +474,6 @@ def _apply_volume_semantics(cfg, runtime: str, *, announce: bool = True) -> bool
     return True
 
 
-def _persist_entries(cfg) -> list:
-    """Return (enabled, data subdirectory, container target) entries."""
-    return [
-        (cfg.persist_postgres, "postgresql", "/var/lib/postgresql"),
-        (cfg.persist_trim_etc, "trim-etc", "/usr/trim/etc"),
-        (cfg.persist_trim_var, "trim-var", "/usr/trim/var"),
-        (cfg.persist_trim_logs, "trim-logs", "/usr/trim/logs"),
-        (cfg.persist_docker, "docker", "/var/lib/docker"),
-        (cfg.persist_apps, "apps", "/usr/local/apps"),
-    ]
-
-
 def _prepare_volume_paths(cfg) -> None:
     """Validate and, where explicitly configured, create host directories.
 
@@ -507,7 +486,7 @@ def _prepare_volume_paths(cfg) -> None:
     if not os.access(cfg.data_path, os.W_OK | os.X_OK):
         raise ValueError(f"data directory is not writable: {cfg.data_path}")
 
-    for enabled, sub, _target in _persist_entries(cfg):
+    for enabled, sub, _target in cfg.persist_entries():
         if not enabled:
             continue
         path = cfg.data_path / sub
@@ -528,7 +507,17 @@ def _prepare_volume_paths(cfg) -> None:
                 raise ValueError(
                     f"read-only volume host path does not exist: {path} ({volume.mount})"
                 )
-            path.mkdir(parents=True, exist_ok=True, mode=0o755)
+            path.mkdir(parents=True, exist_ok=False, mode=0o755)
+            if cfg.auto_volume_access:
+                # A restrictive umask can remove traversal of the bind root
+                # for both Users and AppUsers. Only adjust a newly made root.
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    mode = os.fstat(fd).st_mode & 0o7777
+                    if mode & 0o011 != 0o011:
+                        os.fchmod(fd, mode | 0o011)
+                finally:
+                    os.close(fd)
             eprint(f"已创建目录卷宿主目录: {path} -> {volume.mount}")
         if not os.access(path, os.R_OK | os.X_OK):
             raise ValueError(
@@ -566,7 +555,7 @@ def _prepare_volume_paths(cfg) -> None:
 def _seed_data_dirs(cfg, runtime: str) -> bool:
     """Seed only enabled persistent directories; failure is fatal."""
     option = RELABLE_OPTIONS[cfg.persist_relabel]
-    for enabled, sub, target in _persist_entries(cfg):
+    for enabled, sub, target in cfg.persist_entries():
         if not enabled:
             continue
         host = cfg.data_path / sub
@@ -632,23 +621,92 @@ def _preflight_start(cfg, runtime: str) -> tuple:
     return devices, cap_add
 
 
+def _check_accounts(cfg, runtime):
+    script = Path(__file__).with_name('access_sync.py').read_text(encoding='utf-8')
+    return run([runtime, 'exec', '-i', cfg.container_name, 'python3', '-I', '-', '--check-accounts'],
+               input_text=script, check=False)
+
+
+def _wait_ready(cfg, runtime, seconds, *, check_services=False):
+    url = f"http://127.0.0.1:{cfg.http_port}/"
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            with _open_loopback(url, timeout=min(3, max(0.1, deadline - time.monotonic()))) as resp:
+                ready = resp.status in (200, 302)
+        except (http.client.HTTPException, OSError):
+            ready = False
+        if ready and check_services:
+            checks = ['systemctl is-active --quiet trim_main.service']
+            if cfg.persist_postgres:
+                checks.append('runuser -u postgres -- psql -XAt -d trim -c "SELECT 1" >/dev/null')
+            if cfg.auto_volume_access:
+                checks.extend(['systemctl is-active --quiet fnos-volume-access.service',
+                               'test -S /run/fnos-volume-access/refresh.sock',
+                               'test ! -e /run/fnos-volume-access/error'])
+            ready = run([runtime, 'exec', cfg.container_name, 'timeout', '5', 'sh', '-ec', '\n'.join(checks)],
+                        check=False).returncode == 0
+        if ready:
+            print(f"Web 已就绪: {url}")
+            return True
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+    return False
+
+
+def _guard_existing(cfg, info):
+    if info.get('Name', '').lstrip('/') != cfg.container_name or not info.get('Id'):
+        raise ValueError('无法确认原容器身份')
+    sources = {m['Destination']: Path(m['Source']) for m in info.get('Mounts', [])
+               if m.get('Source') and m.get('Destination')}
+    for target, path in sources.items():
+        if target in cfgmod.RESERVED_CONTAINER_PATHS or cfgmod.VOLUME_MOUNT_RE.fullmatch(target):
+            if not path.is_dir():
+                raise ValueError(f'原容器挂载源缺失，拒绝创建空目录替代 {path}')
+    for host, target, _ in cfg._persist_specs():
+        if target not in sources or sources[target].resolve() != Path(host).resolve():
+            raise ValueError(f'原容器持久化挂载不匹配 {target}，请先核对配置')
+
+
 def cmd_start(args) -> int:
     cfg = _load_cfg(args)
-    runtime = detect_runtime(args.runtime or cfg.runtime)
+    return _start(cfg, detect_runtime(args.runtime or cfg.runtime), args.replace, args.wait)
+
+
+def _start(cfg, runtime, replace, wait):
+    if wait < 0:
+        raise ValueError('--wait 不能为负数')
+    cfg.validate()
+    existing = container_state(runtime, cfg.container_name)
+    if existing['exists'] and not replace:
+        eprint(f"容器 {cfg.container_name} 已存在（{existing['status']}）。使用 restart 或 --replace。")
+        return 5
+    original = None
+    launch_image = cfg.image
+    layer = recovery.pending_layer(cfg)
+    if existing['exists']:
+        if layer:
+            raise ValueError('已有同名容器，拒绝将待恢复快照写入现有实例')
+        original = container_inspect(runtime, cfg.container_name)
+        _guard_existing(cfg, original)
+        if runtime == 'podman':
+            recovery.require_local(runtime)
+            image = image_inspect(runtime, cfg.image)
+            if image.get('Id', '').removeprefix('sha256:') != original.get('Image'):
+                raise ValueError('镜像 ID 已变化，请用 upgrade --image 新镜像 --to 独立目录，避免原库被迁移')
+            launch_image = original['Image']
+    if layer:
+        recovery.require_local(runtime)
+        if any(not p.is_dir() or p.is_symlink() for p in recovery.inventory(cfg).values()):
+            raise ValueError('待恢复实例缺少数据目录或卷')
     try:
         devices, cap_add = _preflight_start(cfg, runtime)
     except (ValueError, RuntimeError, OSError) as exc:
         eprint(f"错误：启动前检查失败：{exc}")
         return 9
 
-    existing = container_state(runtime, cfg.container_name)
-    if existing["exists"] and not args.replace:
-        eprint(f"容器 {cfg.container_name} 已存在（{existing['status']}）。使用 restart 或 --replace。")
-        return 5
-
-    # Seed before touching any existing container.  A failed seed aborts the
-    # start and leaves the old instance untouched.
-    if not _seed_data_dirs(cfg, runtime):
+    # Empty restored directories are intentional. Never seed or re-label a
+    # previous container's mounts while its services may still be writing.
+    if not original and not layer and not _seed_data_dirs(cfg, runtime):
         return 10
 
     seccomp_profile = None
@@ -665,7 +723,7 @@ def cmd_start(args) -> int:
     spec = RunSpec(
         runtime=runtime,
         name=cfg.container_name,
-        image=cfg.image,
+        image=launch_image,
         hostname=cfg.hostname,
         http_port=cfg.http_port,
         https_port=cfg.https_port,
@@ -681,73 +739,202 @@ def cmd_start(args) -> int:
     )
     cmd = build_run_args(spec)
 
-    backup_name = None
-    if existing["exists"]:
-        if existing.get("running"):
-            stopped = run([runtime, "stop", "-t", "30", cfg.container_name], check=False)
-            if stopped.returncode != 0:
-                eprint("错误：无法停止旧容器，已放弃替换；旧实例保持不变。")
-                return 9
-        backup_name = f"{cfg.container_name}-fnos-backup-{int(time.time())}-{os.getpid()}"
-        renamed = run([runtime, "rename", cfg.container_name, backup_name], check=False)
-        if renamed.returncode != 0:
-            detail = (renamed.stderr or renamed.stdout or "").strip()
-            run([runtime, "start", cfg.container_name], check=False)
-            eprint(f"错误：无法重命名旧容器进行备份：{detail}")
-            return 9
-        eprint(f"旧容器已保留为备份: {backup_name}")
+    with tempfile.TemporaryDirectory(prefix='fnos-rebuild-') as scratch:
+        return _launch(cfg, runtime, cmd, original, layer, wait, Path(scratch))
 
+
+def _launch(cfg, runtime, cmd, original, layer, wait, scratch):
+    name = cfg.container_name
+    stopped = renamed = False
+    cid = None
+    timeout = False
+    was_running = original and original['State']['Running']
+    backup_name = f"{name}-fnos-backup-{int(time.time())}-{os.getpid()}"
     try:
+        if original:
+            old_id = original['Id']
+            if was_running:
+                run([runtime, 'stop', '-t', '45', old_id])
+                stopped = True
+            if runtime == 'podman':
+                recovery.stopped(cfg, old_id)
+                layer = scratch / 'system.tar'
+                recovery.offline('capture', cid=old_id, archive=layer)
+                level = recovery.private_level(original)
+                if level:
+                    cmd[3:3] = ['--security-opt', 'label=level:' + level]
+            run([runtime, 'rename', old_id, backup_name])
+            renamed = True
+            eprint(f"旧容器已保留为备份: {backup_name}")
+        if layer:
+            # Populate the new writable layer before PID 1, PostgreSQL and the
+            # ACL service can observe missing accounts or application metadata.
+            cmd = [runtime, 'create', *cmd[3:]]
         eprint("启动: " + " ".join(cmd))
         proc = run(cmd)
-        cid = (proc.stdout or "").strip()[:12]
-        print(f"容器已启动: {cid}")
+        cid = proc.stdout.strip()
+        if layer:
+            recovery.offline('install', cid=cid, archive=layer)
+            run([runtime, 'start', cid])
+        print(f"容器已启动: {cid[:12]}")
         if cfg.storage_simulation and not _apply_storage_simulation(cfg, runtime):
             raise RuntimeError("存储模拟服务安装失败")
         if cfg.volume_semantics and not _apply_volume_semantics(cfg, runtime):
             raise RuntimeError("卷语义兼容层安装失败")
+        if layer and cfg.persist_postgres and cfg.persist_apps:
+            result = _check_accounts(cfg, runtime)
+            if result.returncode:
+                raise RuntimeError(result.stderr.strip() or '账户检查失败')
         if cfg.auto_volume_access:
             access_service.configure(cfg.container_name, runtime, True)
-    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        guarded = bool(original or layer)
+        if (guarded or wait) and not _wait_ready(cfg, runtime, wait or 120, check_services=guarded):
+            timeout = True
+            if not guarded:
+                eprint(f'警告：{wait} 秒内 Web 未就绪，请检查 `{PROG} logs`')
+                return 6
+            raise RuntimeError(f'{wait or 120} 秒内 Web 或关键服务未就绪')
+    except (Exception, KeyboardInterrupt) as exc:
         eprint(f"错误：新容器启动失败：{exc}")
-        run([runtime, "rm", "-f", cfg.container_name], check=False)
-        if backup_name:
-            run([runtime, "rename", backup_name, cfg.container_name], check=False)
-            restored = run([runtime, "start", cfg.container_name], check=False)
-            if restored.returncode == 0:
-                eprint(f"已恢复旧容器 {cfg.container_name}，业务数据未被替换。")
-            else:
-                eprint(
-                    f"警告：旧容器恢复失败；其备份仍为 {backup_name}，"
-                    "请勿删除并检查 `podman ps -a`。"
-                )
-        return 9
-
-    if backup_name:
-        run([runtime, "rm", "-f", backup_name], check=False)
-
-    if args.wait:
-        deadline = time.time() + args.wait
-        url = f"http://127.0.0.1:{cfg.http_port}/"
-        while time.time() < deadline:
-            try:
-                with _open_loopback(url) as resp:
-                    if resp.status in (200, 302):
-                        print(f"Web 已就绪: {url}")
-                        return 0
-            except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
-                pass
-            time.sleep(2)
-        eprint(f"警告：{args.wait} 秒内 Web 未就绪，请检查 `{PROG} logs`")
-        return 6
+        # Never remove an unrelated container that won a race for this name.
+        if cid:
+            # Give the database a normal shutdown before releasing the binds.
+            run([runtime, 'stop', '-t', '45', cid], check=False)
+            if run([runtime, 'rm', cid], check=False).returncode:
+                eprint(f'无法移除新容器 {cid}，请检查容器状态后再恢复旧实例')
+                return 9
+        if renamed and run([runtime, 'rename', old_id, name], check=False).returncode:
+            eprint(f'旧容器仍保留为 {backup_name}，无法恢复原名')
+            return 9
+        if stopped:
+            run([runtime, 'start', old_id])
+            eprint(f'已重新启动旧容器 {name}，共用目录中的写入不会自动撤销。')
+        if not isinstance(exc, (ValueError, RuntimeError, OSError, subprocess.SubprocessError,
+                                KeyboardInterrupt)):
+            raise
+        return 6 if timeout else 9
+    if renamed and run([runtime, 'rm', old_id], check=False).returncode:
+        eprint(f'新容器已就绪，旧容器 {backup_name} 未能删除，请勿同时启动。')
+    if layer and not original:
+        layer.unlink()
+        (layer.parent / 'sha256').unlink()
+        layer.parent.rmdir()
     return 0
 
 
 def cmd_stop(args) -> int:
     cfg = _load_cfg(args)
+    cfg.validate()
     runtime = detect_runtime(args.runtime or cfg.runtime)
-    run([runtime, "stop", "-t", str(args.timeout), cfg.container_name], check=False)
+    run([runtime, "stop", "-t", str(args.timeout), cfg.container_name])
     print("已停止")
+    return 0
+
+
+def _local_instance(args):
+    cfg = _load_cfg(args)
+    cfg.validate()
+    recovery.require_local(detect_runtime(cfg.runtime or 'podman'))
+    info = container_inspect('podman', cfg.container_name)
+    _guard_existing(cfg, info)
+    mismatches = _mount_mismatches('podman', cfg)
+    if mismatches:
+        raise ValueError('；'.join(mismatches))
+    return cfg, info
+
+
+def cmd_backup(args):
+    cfg, _ = _local_instance(args)
+    dest = Path(args.output).expanduser().absolute()
+    recovery.backup(cfg, dest)
+    print(f'离线备份完成，含账户凭据，请私密保存 {dest}')
+    return 0
+
+
+def cmd_restore(args):
+    src = Path(args.backup).expanduser().resolve()
+    if args.verify_only:
+        recovery.verify(src)
+        print('备份文件清单与 SHA-256 校验通过')
+    else:
+        recovery.require_local(detect_runtime('podman'))
+        path = recovery.restore(src, Path(args.to).expanduser().absolute(), args.name)
+        print(f'已恢复到独立目录，尚未启动。请核对镜像和端口后使用 {PROG} start --config {path}')
+    return 0
+
+
+def _resume(cfg, cid, wait):
+    run(['podman', 'start', cid])
+    if not _wait_ready(cfg, 'podman', wait, check_services=True):
+        raise RuntimeError(f'已启动 {cfg.container_name}，但无法确认服务就绪，请检查日志')
+
+
+def cmd_upgrade(args):
+    cfg, old = _local_instance(args)
+    dest = Path(args.to).expanduser().absolute()
+    name = args.name or cfg.container_name + '-upgrade'
+    image = image_inspect('podman', args.image)
+    if not image.get('Id') or not (image.get('Labels') or {}).get('org.fnos-container.fnos-version'):
+        raise ValueError('请指定由 fnos-container 构建的本地镜像')
+    # Pin the image ID, even if the operator moves the tag during the copy.
+    image_id = image['Id']
+    recovery.check_sources(cfg, dest)
+    recovery.relocated(cfg, dest, name, image_id)
+    if args.wait <= 0 or dest.exists() or dest.is_symlink() or container_inspect('podman', name):
+        raise ValueError('升级需要新的目录和容器名，--wait 必须大于零')
+    running = old['State']['Running']
+    if running:
+        run(['podman', 'stop', '-t', '45', old['Id']])
+    try:
+        path = recovery.clone(cfg, dest, name, image_id, old['Id'])
+        new = cfgmod.load(path)
+        result = _start(new, 'podman', False, args.wait)
+        if result:
+            raise RuntimeError(f'升级副本启动失败，退出码 {result}')
+        current = container_inspect('podman', name)
+        previous = Path(args.config).expanduser() if args.config else cfgmod.DEFAULT_CONFIG_PATH
+        (dest / 'previous.json').write_text(json.dumps({
+            'config': str(previous.resolve()), 'id': old['Id'], 'current': current['Id'],
+        }, indent=2))
+    except (Exception, KeyboardInterrupt):
+        if running:
+            if container_state('podman', name).get('running'):
+                eprint(f'副本 {name} 仍在运行，原容器保持停止，请核对状态。')
+            else:
+                eprint('升级未完成，正在重新启动原实例。')
+                _resume(cfg, old['Id'], args.wait)
+        raise
+    print(f'升级副本已就绪，请改用配置 {path}。原容器和原目录已保留。')
+    print(f'回退命令 {PROG} rollback --config {path}')
+    return 0
+
+
+def cmd_rollback(args):
+    cfg, current = _local_instance(args)
+    record = json.loads(Path(args.config).expanduser().with_name('previous.json').read_text())
+    if (args.wait <= 0 or not isinstance(record, dict) or
+            not all(isinstance(record.get(k), str) and record[k] for k in ('current', 'config', 'id')) or
+            record['current'] != current['Id'] or record['current'] == record['id']):
+        raise ValueError('升级副本身份不匹配或等待时间无效')
+    previous = cfgmod.load(Path(record['config']))
+    previous.validate()
+    old = recovery.stopped(previous, record['id'])
+    _guard_existing(previous, old)
+    mismatches = _mount_mismatches('podman', previous)
+    if mismatches:
+        raise ValueError('；'.join(mismatches))
+    running = current['State']['Running']
+    if running:
+        run(['podman', 'stop', '-t', '45', current['Id']])
+    try:
+        _resume(previous, old['Id'], args.wait)
+    except (Exception, KeyboardInterrupt):
+        if running:
+            if container_state('podman', previous.container_name).get('running'):
+                run(['podman', 'stop', '-t', '45', old['Id']])
+            run(['podman', 'start', current['Id']])
+        raise
+    print(f"已切回原实例 {record['config']}。升级后的新增数据仍在副本中，未合并。")
     return 0
 
 
@@ -756,6 +943,7 @@ def cmd_restart(args) -> int:
     runtime = detect_runtime(args.runtime or cfg.runtime)
     try:
         cfg.validate()
+        _guard_existing(cfg, container_inspect(runtime, cfg.container_name))
         _simulation_settings(cfg) if cfg.storage_simulation else None
         _prepare_volume_paths(cfg)
     except (ValueError, RuntimeError, OSError) as exc:
@@ -1162,6 +1350,10 @@ def cmd_doctor(args) -> int:
                 add(f"native volume {volume.mount}", probe.returncode == 0,
                     "ID 和 UUID 一致" if not probe.returncode else
                     probe.stderr.strip() or "未登记，请在创建用户后运行 prepare-volume")
+        if cfg.persist_postgres and cfg.persist_apps:
+            accounts = _check_accounts(cfg, runtime)
+            add('user and application accounts', accounts.returncode == 0,
+                accounts.stdout.strip() or accounts.stderr.strip())
         if cfg.auto_volume_access:
             worker = run([runtime, "exec", cfg.container_name, "systemctl", "is-active",
                           access_service.SERVICE], check=False)
@@ -1376,8 +1568,34 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config")
     p.add_argument("--runtime", choices=["podman", "docker"])
     p.add_argument("--replace", action="store_true")
-    p.add_argument("--wait", type=int, default=0, help="等待 Web 就绪的秒数")
+    p.add_argument("--wait", type=int, default=0, help="等待 Web 就绪的秒数，重建和恢复默认检查 120 秒")
     p.set_defaults(func=cmd_start)
+
+    p = sub.add_parser('backup', help='备份已正常停止的本机 Podman 实例和所有目录卷')
+    p.add_argument('--config')
+    p.add_argument('--output', required=True, metavar='DIR', help='尚不存在的备份目录')
+    p.set_defaults(func=cmd_backup, runtime='podman')
+
+    p = sub.add_parser('restore', help='校验可信备份，恢复到独立新目录，不启动容器')
+    p.add_argument('backup', metavar='BACKUP_DIR')
+    group = p.add_mutually_exclusive_group(required=True)
+    group.add_argument('--verify-only', action='store_true', help='仅校验清单和文件 SHA-256')
+    group.add_argument('--to', metavar='DIR', help='尚不存在的目标目录')
+    p.add_argument('--name', help='新容器名，默认追加 -restored')
+    p.set_defaults(func=cmd_restore)
+
+    p = sub.add_parser('upgrade', help='停机复制到新目录并用指定本地镜像启动副本，保留原实例')
+    p.add_argument('--config')
+    p.add_argument('--image', required=True)
+    p.add_argument('--to', required=True, metavar='DIR')
+    p.add_argument('--name', help='新容器名，默认追加 -upgrade')
+    p.add_argument('--wait', type=int, default=120)
+    p.set_defaults(func=cmd_upgrade, runtime='podman')
+
+    p = sub.add_parser('rollback', help='停止升级副本并启动原实例，副本的新数据不会合并')
+    p.add_argument('--config', required=True, help='升级生成的副本配置')
+    p.add_argument('--wait', type=int, default=120)
+    p.set_defaults(func=cmd_rollback, runtime='podman')
 
     p = sub.add_parser("stop", help="停止容器")
     p.add_argument("--config")
@@ -1508,7 +1726,7 @@ def main(argv=None) -> int:
     except FileNotFoundError as exc:
         eprint(f"错误：{exc}")
         return 2
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         eprint(f"错误：{exc}")
         return 1
 

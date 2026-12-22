@@ -31,6 +31,35 @@ def query(database, sql):
     return [json.loads(line) for line in proc.stdout.splitlines()]
 
 
+def check_accounts():
+    """Read-only cross-check before allowing the worker to reconcile grants."""
+    users = query('trim', 'SELECT uid FROM public.users WHERE uid >= 1000 AND uid <> 65534')
+    group = grp.getgrnam('Users').gr_gid
+    for row in users:
+        if pwd.getpwuid(row['uid']).pw_gid != group:
+            raise ValueError(f"用户 UID {row['uid']} 的主组不匹配")
+    # 1.2.1202 sets is_uninstall even on running official store apps.
+    apps = query('appcenter', """SELECT app_name FROM public.app
+        WHERE is_docker IS NOT TRUE AND status IS DISTINCT FROM 'uninstalled'""")
+    app_group = grp.getgrnam('AppUsers').gr_gid
+    count = 0
+    for row in apps:
+        name = row['app_name']
+        if not re.fullmatch(r'[A-Za-z0-9][\w.-]*', name):
+            raise ValueError('应用名称异常')
+        root = Path('/var/apps') / name
+        if not (root / 'manifest').is_file() or not (root / 'target').is_dir():
+            raise ValueError(f'已安装应用缺少清单或目标目录 {name}')
+        privilege = root / 'config/privilege'
+        if privilege.is_file():
+            user = json.loads(privilege.read_text()).get('username')
+            if user and user != 'root':
+                if pwd.getpwnam(user).pw_gid != app_group:
+                    raise ValueError(f'应用账户主组不匹配 {name}')
+                count += 1
+    return f'用户 {len(users)}，应用 {len(apps)}，独立应用账户 {count}'
+
+
 def targets(volumes):
     """Use native users, per-volume exclusions and the actual mounted UUID."""
     mounts = {line.split()[4] for line in Path("/proc/self/mountinfo").read_text().splitlines()}
@@ -155,13 +184,13 @@ def grants(homes):
     return wanted
 
 
-def open_dir(path):
+def open_dir(path, *, volume_root=None):
     """Pin directories below a single bind mount. Never follow a user link."""
     parts = path.split("/")
     if (len(parts) < 3 or parts[0] or not re.fullmatch(r"vol[1-9][0-9]*", parts[1])
             or not parts[2].isdigit() or any(p in ("", ".", "..") for p in parts[1:])):
         raise ValueError("invalid directory")
-    fd = os.open("/" + parts[1], DIR)
+    fd = os.open(volume_root if volume_root is not None else "/" + parts[1], DIR)
     try:
         device = os.fstat(fd).st_dev
         for part in parts[2:]:
@@ -218,12 +247,13 @@ def compose(original, wanted):
     )
 
 
-def save(records):
-    tmp = STATE.with_suffix(".tmp")
+def save(records, *, state=None):
+    state = STATE if state is None else state
+    tmp = state.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_NOFOLLOW | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(records, f)
-    tmp.replace(STATE)
+    tmp.replace(state)
 
 
 def reconcile(records, wanted):
@@ -277,7 +307,12 @@ def sync(clear=False):
 
 
 if __name__ == "__main__":
-    if "--clear" in sys.argv:
+    if "--check-accounts" in sys.argv:
+        try:
+            print(check_accounts())
+        except (OSError, KeyError, ValueError, subprocess.SubprocessError) as exc:
+            sys.exit(f'账户检查失败 {exc}')
+    elif "--clear" in sys.argv:
         sync(clear=True)
     elif "--once" in sys.argv:
         sync()

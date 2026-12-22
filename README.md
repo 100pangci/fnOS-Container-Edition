@@ -39,7 +39,7 @@
 ## 当前状态
 
 已从启动与 Web 登录验证推进到可写目录卷、用户隔离和原生应用的实际运行。
-最新验收（2026-12-17）：**fnOS 1.2.1202 / Fedora 45 / rootless Podman 6.2.1 / SELinux Enforcing / XFS 目录卷**，未挂载宿主块设备。
+2026-12-17 在 **fnOS 1.2.1202 / Fedora 45 / rootless Podman 6.2.1 / SELinux Enforcing** 上验收了 XFS 目录卷，未挂载宿主块设备。12 月 22 日补测了已有文件只读挂载、容器重建和恢复。
 项目仍处于实验阶段，请使用独立目录测试并备份重要数据。
 
 | 能力 | 状态 |
@@ -51,6 +51,8 @@
 | 初始化与管理员账户 | 已验证 |
 | 登录、桌面加载、重启后持久化 | 已验证 |
 | CLI `start` 数据卷 seed 与 `restart` | 已验证 |
+| 同镜像重建、冷备份恢复、升级回退 | 重建和恢复后可登录、播放音乐与影视、查看相册缩略图。升级回退使用同一镜像，跨版本迁移待验证，详见[恢复说明](docs/recovery.md) |
+| 直接读取已有文件 | [只读挂载已有目录](docs/acceptance.md#直接读取已有文件)，管理员可在文件管理器内浏览、下载，内容校验通过 |
 | 可写目录卷 | fnOS 1.2.1202 已验证新建、复制、移动、重命名、下载、跨用户隔离与重启持久化，支持[自动初始化和应用授权](docs/acceptance.md) |
 | 回收站 / 原生 ACL（bind 目录卷） | 已验证（opt-in `volume_semantics`；trash/restore/clear 与内核级 ACL 强制实测） |
 | 文件管理器上传 | 已验证网页拖拽、下载比对及签名上传 SHA-256 校验 |
@@ -114,6 +116,8 @@ cd fnOS-Container-Edition
 只想试用 Web 桌面而不创建可写卷时，可以省略 `--local-volume`；普通初始化默认
 不启用自动卷访问，Web 端口默认不限制到回环地址。
 
+已有文件可[作为只读 `/vol2` 挂载](docs/acceptance.md#直接读取已有文件)。登录后打开 **文件管理 → 管理员视角 → 设备全部文件 → 存储空间2**，无需上传或移动原文件。
+
 可选的 ISO 检查和部署自检：
 
 ```bash
@@ -125,6 +129,11 @@ cd fnOS-Container-Edition
 
 HTTPS `https://127.0.0.1:5667/` 使用自签名证书，且直连 nginx、不经过存储桥。
 当前推荐通过 HTTP 端口进行本机功能验收。
+
+### 重建或升级前
+
+请先[停机备份并校验](docs/recovery.md)。同镜像重建用 `start --replace`，保留原容器直到新容器通过检查。
+切换镜像用 `upgrade` 在独立目录中启动副本。不要提前删除原容器，部分账户和应用文件在容器可写层中。
 
 ### 存储元数据桥（默认启用）
 
@@ -157,6 +166,10 @@ nginx，不经过模拟。
 | `init` | 创建本地部署配置 |
 | `start` | 创建并启动容器，可选 `--wait` 等待 Web 就绪 |
 | `stop` / `restart` | 停止/重启容器 |
+| `backup --output DIR` | 将正常停止的本机 Podman 实例和目录卷备份到新目录 |
+| `restore BACKUP --to DIR` | 校验备份并恢复到独立目录，可用 `--verify-only` 单独校验 |
+| `upgrade --image IMAGE --to DIR` | 从停机副本切换镜像，保留原容器和数据 |
+| `rollback --config DIR/config.json` | 停止升级副本并启动原实例，不合并副本写入 |
 | `status` | 显示容器与镜像状态 |
 | `logs` | 查看容器日志 |
 | `sync-access` | 按配置启停用户目录与应用 ACL 自动同步 |
@@ -239,7 +252,7 @@ PYTHONPATH=src python3 -m fnos_client \
 - `data_dir` 下会持久化 PostgreSQL、`/usr/trim/etc`、`/usr/trim/var`、日志等目录。
 - `persist_apps` 默认为 true，把 `/usr/local/apps` 映射到 `data_dir/apps`。应用中心
   的“系统分区”安装（`install_type=root`）会把应用与数据放在这里；不持久化时，
-  应用只存在于容器可写层，`--replace`/重建镜像后会丢失。应用目录持久化不等于已验证重建后应用账号恢复。
+  应用只存在于容器可写层，重建后会丢失。应用账户和安装元数据还需要[重建时恢复](docs/recovery.md)。
   首次启动且宿主目录为空时，
   会先从镜像拷贝一份 `/usr/local/apps` 骨架。
 - `storage_simulation` 默认为 true。`start` 会把宿主 `http_port` 发布到容器内
@@ -352,6 +365,8 @@ src/fnos_container/
   volume_compat.py              # 卷语义 shim 构建、注入与状态
   perm_compat.py                # 权限 shim 构建、注入与状态
   access_service.py             # 自动卷登记和用户/应用权限同步服务管理
+  recovery.py                   # 冷备份、校验、独立恢复和升级副本
+  offline.py                    # Podman 用户命名空间中的离线归档和账户恢复
   cli.py                        # 命令行入口
 src/fnos_bridge/
   protocol.py                   # HTTP/WebSocket 帧与 RPC 解析
@@ -391,6 +406,7 @@ python3 -m unittest discover -s tests -v
 测试不依赖官方 ISO：ISO 解析测试使用合成的目录记录，配置/运行时测试使用纯数据，
 登录协议测试使用仓库内模拟的 fnOS WebSocket 服务器（RSA/AES/HMAC 全流程）。
 测试覆盖兼容桥协议、Provider、代理辅助函数、登录客户端、应用中心 REST 客户端、模拟服务及目录卷访问等功能；实际运行验收见 [docs/acceptance.md](docs/acceptance.md)。
+离线回归还覆盖备份校验与回滚。另有[独立实例重建测试](docs/recovery.md#验证边界)。
 
 真实运行测试默认跳过，设置环境变量后才会连接正在运行的容器：
 
@@ -428,7 +444,8 @@ GitHub Actions 也会在 Debian 12、Ubuntu 24.04、Fedora 上运行同一组测
   [docs/acceptance.md](docs/acceptance.md)。
 - 已验证系统分区型 FPK 的 REST 安装流程及飞牛音乐、相册、影视的指定功能；
   卷安装型 FPK、Web UI 点击安装、应用升级、远程挂载作为安装卷及硬件转码尚未验证。
-  完整重启持久化已验证，重建容器后的应用账号恢复仍待验证。
+  完整重启、同镜像重建及冷恢复后，三款应用账户和目录授权均已验证。
+- 备份含账户凭据和私有数据，未加密。仅恢复可信备份。跨版本迁移仍待验证。
 - SMB、WebDAV 共享导出仅在容器内完成认证读写及删除测试；尚未验证共享端口发布、
   局域网客户端访问或 NFS。共享服务需要单独启用，权限兼容层不会自动启动它们。
 - 远程挂载需要显式启用 `fuse_remote_mount`（`/dev/fuse` 和高风险 `CAP_SYS_ADMIN`）。

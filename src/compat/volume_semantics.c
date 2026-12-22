@@ -657,8 +657,10 @@ static int open_volume_base(const struct vol_path *vp)
         return -1;
     }
     const char *volname = vp->volume[0] == '/' ? vp->volume + 1 : vp->volume;
+    /* This fd is only an anchor for openat(uid). A 0711 volume permits
+     * traversal into one's home without listing other users' directories. */
     int vfd = openat(root, volname,
-                     O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                     O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     int saved = errno;
     close(root);
     if (vfd < 0) {

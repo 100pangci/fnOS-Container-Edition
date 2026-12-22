@@ -48,9 +48,10 @@ boundary.
 
 The project has progressed beyond boot and web login to writable directory-backed
 volumes, user isolation and real native application workloads.
-Latest acceptance test (2026-12-17): **fnOS 1.2.1202 / Fedora 45 / rootless
+The 2026-12-17 acceptance test used **fnOS 1.2.1202 / Fedora 45 / rootless
 Podman 6.2.1 / SELinux Enforcing / XFS directory volume**, without host block
-devices. This is still experimental; use dedicated test directories and back up
+devices. Follow-up tests on December 22 covered existing read-only files,
+container recreation and recovery. This is still experimental. Use dedicated test directories and back up
 important data.
 
 | Capability | Status |
@@ -62,6 +63,8 @@ important data.
 | Initialization and administrator account | Verified |
 | Login, desktop, persistence across restarts | Verified |
 | CLI `start` data-volume seeding and `restart` | Verified |
+| Rebuilds, offline backups and rollback | Verified login, Music and Media playback and Photos thumbnails after rebuilding and restoring. Upgrade and rollback used the same image. See [recovery instructions](docs/recovery.md) |
+| Existing host files | Verified browsing and downloading files from a [read-only directory volume](docs/acceptance.md#直接读取已有文件) in the file manager's administrator view |
 | Writable bind mounts | Verified on 1.2.1202 with automatic user directory setup, including browser drag-and-drop, file operations and isolation between two users |
 | Trash / native ACL on bind-mounted volumes | Verified (opt-in `volume_semantics`; trash/restore/clear and kernel-enforced ACL) |
 | Storage metadata | The bridge reports real filesystem capacity. Writable bind mounts need explicit configuration |
@@ -85,6 +88,11 @@ For a new local test instance, `init --local-volume DIR` uses an empty
 private directory with `:Z` and binds the web ports to loopback. It enables
 `auto_volume_access` to register volumes, create private user directories and
 sync application permissions to POSIX ACLs. Existing configurations default to off. See [deployment and results](docs/acceptance.md).
+
+To browse existing files, add a second entry to `volumes` with `mount` set to
+`/vol2` and `read_only` set to `true`. Open File Manager → Administrator view →
+All device files → Storage space 2. Even a read-only mount can change SELinux
+labels recursively if you select `private` or `shared`.
 
 <a name="guide-2"></a>
 
@@ -160,6 +168,12 @@ HTTPS at `https://127.0.0.1:5667/` uses a self-signed certificate and connects
 directly to nginx, bypassing the storage bridge. Use the HTTP port for local
 functional acceptance testing.
 
+### Before rebuilding or upgrading
+
+[Back up and verify the stopped instance](docs/recovery.md). Keep the original
+container so `start --replace` can capture its accounts and application metadata.
+Use `upgrade` to start a separate copy when changing images.
+
 ### Storage metadata bridge (enabled by default)
 
 System status and directory-volume metadata are provided
@@ -200,6 +214,10 @@ or user directories; real file operations require the directory-volume and volum
 | `init` | Create the local deployment configuration |
 | `start` | Create and start the container; optional `--wait` for web readiness |
 | `stop` / `restart` | Stop/restart the container |
+| `backup --output DIR` | Back up a cleanly stopped local Podman instance and its directory volumes. Keep the unencrypted backup private |
+| `restore BACKUP --to DIR` | Verify a trusted backup and restore it to a separate directory. Use `--verify-only` to check the files alone |
+| `upgrade --image IMAGE --to DIR` | Start a copy on the requested local image and retain the original instance |
+| `rollback --config DIR/config.json` | Stop the upgrade copy and start the original. New writes stay in the copy |
 | `status` | Show container and image status |
 | `logs` | View container logs |
 | `sync-access` | Enable or disable automatic user-directory and ACL sync according to configuration |
@@ -286,9 +304,8 @@ See [examples/config.json](examples/config.json) for the template. The default l
 - `persist_apps` defaults to true and bind-mounts `/usr/local/apps` to
   `data_dir/apps`. Application Center "system partition" installs
   (`install_type=root`) keep binaries and data there; without it, apps live
-  only in the container layer and are lost on `--replace` or a rebuild. Persisting
-  the app directories does not establish that app accounts recover after container
-  recreation. On
+  only in the container layer and are lost on a rebuild. Application accounts and
+  installation metadata also require [recovery](docs/recovery.md). On
   first start with an empty host directory the image's `/usr/local/apps`
   skeleton is copied in.
 - `storage_simulation` defaults to true. `start` publishes the host
@@ -427,6 +444,8 @@ src/fnos_container/
   volume_compat.py              # volume-semantics shim build, injection and status
   perm_compat.py                # permission shim build, injection and status
   access_service.py             # automatic volume and user/application ACL sync service
+  recovery.py                   # offline backups, verification, restores and upgrade copies
+  offline.py                    # archive and account operations in the Podman user namespace
   cli.py                        # command-line entry point
 src/fnos_bridge/
   protocol.py                   # HTTP/WebSocket framing and RPC parsing
@@ -460,6 +479,8 @@ use a mock fnOS WebSocket server that performs the full RSA/AES/HMAC flow. The
 suite covers compatibility-bridge protocol, providers, proxy helpers, login,
 Application Center, simulation services and directory-volume access. See
 [docs/acceptance.md](docs/acceptance.md) for live acceptance testing.
+Offline tests also cover backup integrity checks and rollback. The optional
+[recovery test](docs/recovery.md) creates its own disposable Podman containers.
 
 Live acceptance tests are skipped unless configured:
 
@@ -502,8 +523,10 @@ storage experiments have so far only been performed on Fedora Server + Podman.
 - System-partition FPK installation through REST and selected functions of fnOS
   Music, Photos and Media have been verified. Volume-type FPKs, Web UI click-to-install,
   app upgrades, remote mounts as installation volumes and hardware transcoding
-  are unverified. Persistence across a full restart passed; application account
-  recovery after container recreation is unverified.
+  are unverified. Application accounts and grants survived a full restart,
+  same-image rebuild and offline restore for all three apps.
+- Backups contain credentials and private data in unencrypted archives. Restore
+  only trusted backups. Cross-version migration remains unverified.
 - SMB and WebDAV share export passed in-container authenticated read/write and
   delete tests only. Published share ports, LAN clients and NFS have not been
   tested. Shared services need to be enabled separately; the permission

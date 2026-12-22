@@ -58,7 +58,12 @@ secrets/
 id_rsa*
 
 # --- 运行时数据 ---
-vol1/
+vol[0-9]*/
+.fnos-recovery/
+system.tar
+data-*.tar
+vol[0-9]*.tar
+previous.json
 data/
 logs/
 *.log

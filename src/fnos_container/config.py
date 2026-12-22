@@ -355,10 +355,9 @@ class Config:
     # Mount specs
     # ------------------------------------------------------------------
 
-    def _persist_specs(self) -> list:
-        relabel = self._relabel(self.persist_relabel, field_name="persist_relabel")
-        option = RELABLE_OPTIONS[relabel]
-        entries = [
+    def persist_entries(self) -> list:
+        """Single inventory for mounts, first-boot seeding and offline copies."""
+        return [
             (self.persist_postgres, "postgresql", "/var/lib/postgresql"),
             (self.persist_trim_etc, "trim-etc", "/usr/trim/etc"),
             (self.persist_trim_var, "trim-var", "/usr/trim/var"),
@@ -366,11 +365,11 @@ class Config:
             (self.persist_docker, "docker", "/var/lib/docker"),
             (self.persist_apps, "apps", "/usr/local/apps"),
         ]
-        specs = []
-        for enabled, sub, target in entries:
-            if enabled:
-                specs.append((str(self.data_path / sub), target, option))
-        return specs
+
+    def _persist_specs(self) -> list:
+        relabel = self._relabel(self.persist_relabel, field_name="persist_relabel")
+        return [(str(self.data_path / sub), target, RELABLE_OPTIONS[relabel])
+                for enabled, sub, target in self.persist_entries() if enabled]
 
     def volume_specs(self) -> list:
         """Return ``(host, container, mount_options)`` triples.
@@ -491,15 +490,7 @@ def init(path: Optional[Path] = None, force: bool = False) -> tuple:
         save(cfg, path)
         created = True
     cfg.data_path.mkdir(parents=True, exist_ok=True)
-    entries = (
-        (cfg.persist_postgres, "postgresql"),
-        (cfg.persist_trim_etc, "trim-etc"),
-        (cfg.persist_trim_var, "trim-var"),
-        (cfg.persist_trim_logs, "trim-logs"),
-        (cfg.persist_docker, "docker"),
-        (cfg.persist_apps, "apps"),
-    )
-    for enabled, sub in entries:
+    for enabled, sub, _ in cfg.persist_entries():
         if enabled:
             (cfg.data_path / sub).mkdir(parents=True, exist_ok=True)
     return cfg, path, created
