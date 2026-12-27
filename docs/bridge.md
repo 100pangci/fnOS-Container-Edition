@@ -179,15 +179,9 @@ Number.isInteger(storId) && storId > 0 && mountpoint === `/vol${storId}`
 
 ### 4.2 手动模式（调试）
 
-手动桥不安装 systemd 服务，适合临时验证。先确保容器内存在虚拟卷目录
-（把 `fnos` 换成实际容器名）：
+手动桥在当前进程前台运行，不安装 systemd 服务。它从**运行桥的进程所在环境**读取挂载信息。如果在宿主启动，容器里的 `/vol1` 不会自动出现在该进程的挂载空间。只调试系统状态时可用 `--no-virtual-volume`。要核对实际目录卷，优先使用容器内托管桥。
 
-```bash
-podman exec fnos sh -lc \
-  'mkdir -p /vol1 && printf "bridge read-only volume\n" > /vol1/README.txt'
-```
-
-启动兼容桥：
+以下示例假设宿主 5666 直接转发到容器 nginx，5668 尚未占用。请先用 `status --json` 确认上游端口，避免把手动桥叠加到托管桥上。
 
 ```bash
 ./fnos-container bridge \
@@ -195,10 +189,10 @@ podman exec fnos sh -lc \
   --listen 127.0.0.1:5668 \
   --volume-name vol1 \
   --volume-mount /vol1 \
-  --volume-size 8589934592
+  --volume-read-only
 ```
 
-然后打开 `http://localhost:5668/`。此时直接访问 5666 仍是未修改的 fnOS。
+然后打开 `http://localhost:5668/`。如果桥进程无法读取 `/vol1` 的文件系统统计，卷会显示为 `notReady`，容量为零。
 
 手动模式参数：
 
@@ -210,7 +204,9 @@ podman exec fnos sh -lc \
 | `--virtual-volume` / `--no-virtual-volume` | 启用 | 只读虚拟卷元数据；`--no-virtual-volume` 只保留系统状态 provider |
 | `--volume-name` | `vol1` | 显示名称 |
 | `--volume-mount` | `/vol1` | 必须是 `/volN`，`storId` 由此推导 |
-| `--volume-size` | 8 GiB | 元数据容量 |
+| `--volume-size` | `0` | 旧版兼容参数。数据卷容量读取自 `statvfs`，传入数字不会设置容量或配额 |
+| `--volume-read-only` | 关闭 | 单卷模式下把元数据标为只读。真实只读挂载仍报告只读，写入权限由挂载和文件系统控制 |
+| `--volumes-file` | 未指定 | 从 JSON 数组读取目录卷描述，非空列表取代单卷参数。空数组关闭虚拟卷元数据 |
 | `-v` / `--verbose` | 关闭 | 记录请求、失败方法与 provider 命中 |
 
 ### 4.3 SELinux/MCS 标签冲突（常见问题）

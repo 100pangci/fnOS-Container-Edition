@@ -24,6 +24,18 @@ cfg="$HOME/.config/fnos-test/config.json"
 `umask 077` 下，CLI 为自动管理的新建可写卷根目录保留穿越权限（`0711`）。
 用户可以访问自己的私有目录，不能靠穿越权限列出卷根。已有目录的模式保持不变。
 
+## 核对启动结果
+
+继续使用上面的 `cfg`。省略 `--config` 会改为读取默认实例。
+
+```bash
+./fnos-container status --config "$cfg" --json
+./fnos-container doctor --config "$cfg" --json
+./fnos-container logs --config "$cfg" --tail 100
+```
+
+`status --json` 输出状态后即返回 0。验收时查看 `container.status`、`web`、`volumes.error` 和 `volumes.mismatches`。其中 `storage_simulation.effective` 只表示发布端口与预期端口一致，启用存储桥时还要核对 `volumes_consistent` 和服务状态。`doctor --json` 返回检查项数组，全部通过时退出码为 0，有未通过项时为 1，可按各项的 `check`、`ok` 和 `detail` 排查。
+
 ## 直接读取已有文件
 
 保留上面的可写 `/vol1`。把已有目录作为第二个只读卷，在配置的 `volumes` 数组中追加以下对象，
