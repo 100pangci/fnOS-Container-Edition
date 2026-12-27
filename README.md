@@ -106,8 +106,7 @@ cd fnOS-Container-Edition
 打开 **http://localhost:5666/**，首次进入初始化页面创建超级管理员，随后登录 Web 桌面。
 新建目录卷配置会自动启用存储桥、卷语义兼容层及 `auto_volume_access`，登记 `/vol1`、
 创建用户私有目录并同步应用授权。请为用户选择不限额；有限容量配额尚不支持。
-配置默认保存于 `~/.config/fnos-container/config.json`，持久化目录位于配置旁的
-`config-data`。此模式仅绑定本机 Web 端口；如需局域网访问，可修改
+配置默认保存于 `~/.config/fnos-container/config.json`。设置 `XDG_CONFIG_HOME` 后，默认路径为 `$XDG_CONFIG_HOME/fnos-container/config.json`。带 `--local-volume` 初始化时，持久化目录与配置文件同级，以文件主名加 `-data` 命名，例如 `lab.json` 对应 `lab-data/`。此模式仅绑定本机 Web 端口；如需局域网访问，可修改
 `web_local_only` 并重建容器，注意访问控制及防火墙。SELinux 私有标签（`:Z`）会
 递归修改专用目录标签。
 
@@ -126,7 +125,7 @@ cd fnOS-Container-Edition
 
 ```bash
 ./fnos-container inspect /path/to/fnos.iso
-./fnos-container inspect /path/to/fnos.iso --rootfs --json
+./fnos-container inspect /path/to/fnos.iso --rootfs --hash --json
 ./fnos-container doctor
 ./fnos-container status
 ```
@@ -164,21 +163,22 @@ nginx，不经过模拟。
 
 | 命令 | 说明 |
 |---|---|
-| `inspect <iso>` | 校验 ISO、显示版本、载荷大小与 SHA-256 |
-| `inspect <iso> --rootfs` | 流式分析 `trimfs.tgz`（发行版、架构、服务文件、fstab） |
+| `inspect <iso>` | 检查 ISO 结构，显示卷标、版本、载荷路径和大小 |
+| `inspect <iso> --hash` | 额外计算 ISO 和 `trimfs.tgz` 两份 SHA-256，可与 `--rootfs`、`--json` 同用 |
+| `inspect <iso> --rootfs` | 流式分析 `trimfs.tgz`，报告系统版本、架构、内核、归档条目和 fstab 中的 trimafs 标记 |
 | `build <iso>` | 重打包 RootFS、注入兼容层、`podman import` 为 OCI 镜像 |
 | `init` | 创建本地部署配置 |
-| `start` | 创建并启动容器，可选 `--wait` 等待 Web 就绪 |
+| `start [--wait SECONDS]` | 普通新建默认不等待。重建和恢复启动默认留出 120 秒检查 Web 与关键服务 |
 | `stop` / `restart` | 停止/重启容器 |
 | `backup --output DIR` | 将正常停止的本机 Podman 实例和目录卷备份到新目录 |
 | `restore BACKUP --to DIR` | 校验备份并恢复到独立目录，可用 `--verify-only` 单独校验 |
 | `upgrade --image IMAGE --to DIR` | 从停机副本切换镜像，保留原容器和数据 |
 | `rollback --config DIR/config.json` | 停止升级副本并启动原实例，不合并副本写入 |
-| `status` | 显示容器与镜像状态 |
-| `logs` | 查看容器日志 |
+| `status [--json]` | 查看容器、Web、镜像、挂载差异和桥接状态 |
+| `logs [--tail N] [-f]` | 默认查看最近 200 行。`-f` 持续跟踪日志 |
 | `sync-access` | 按配置启停用户目录与应用 ACL 自动同步 |
-| `prepare-volume` | 登记指定卷并为已有用户创建私有目录 |
-| `doctor` | 检查运行时、读写模式、SELinux 标签、原生卷记录、兼容层及上传服务 |
+| `prepare-volume --mount /vol1 --user USER` | 登记指定卷并为已有用户创建私有目录 |
+| `doctor [--json]` | 检查运行时、读写模式、SELinux 标签、原生卷记录、兼容层及上传服务 |
 | `bridge` | 手动调试系统状态与卷元数据桥；支持 `--volumes-file` 指定目录卷，托管模式由 `start` 自动部署 |
 | `compat` | 手动构建、安装、卸载和检查卷语义/权限兼容库 |
 

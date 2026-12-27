@@ -142,8 +142,10 @@ The new directory-volume configuration enables the storage bridge, volume
 semantics and `auto_volume_access` to register `/vol1`, create private user
 directories and sync application permissions. Choose unlimited user quotas;
 finite capacity quotas are not supported.
-The default configuration is `~/.config/fnos-container/config.json`; persistent
-data is in the adjacent `config-data` directory. This mode binds the web
+The configuration defaults to `~/.config/fnos-container/config.json` or
+`$XDG_CONFIG_HOME/fnos-container/config.json` when set. With `--local-volume`,
+persistent data lives next to the configuration file in a directory named
+from its stem, e.g. `config-data/` for `config.json` or `lab-data/` for `lab.json`. This mode binds the web
 ports to localhost. For LAN access, change `web_local_only` and recreate the
 container, taking account of access control and firewall rules. SELinux private
 labels (`:Z`) recursively relabel the dedicated directories.
@@ -164,7 +166,7 @@ Optional ISO inspection and deployment diagnostics:
 
 ```bash
 ./fnos-container inspect /path/to/fnos.iso
-./fnos-container inspect /path/to/fnos.iso --rootfs --json
+./fnos-container inspect /path/to/fnos.iso --rootfs --hash --json
 ./fnos-container doctor
 ./fnos-container status
 ```
@@ -213,21 +215,22 @@ or user directories; real file operations require the directory-volume and volum
 
 | Command | Description |
 |---|---|
-| `inspect <iso>` | Validate the ISO; show version, payload size and SHA-256 |
-| `inspect <iso> --rootfs` | Stream-analyze `trimfs.tgz` (distribution, architecture, service files, fstab) |
+| `inspect <iso>` | Check ISO structure and report the volume label, version, payload path and size |
+| `inspect <iso> --hash` | Compute SHA-256 for both the ISO and `trimfs.tgz`. Can be combined with `--rootfs` and `--json` |
+| `inspect <iso> --rootfs` | Stream `trimfs.tgz` and report OS, architecture, kernel, entry count and whether fstab mentions trimafs |
 | `build <iso>` | Repack the RootFS, inject the compatibility layer, `podman import` as an OCI image |
 | `init` | Create the local deployment configuration |
-| `start` | Create and start the container; optional `--wait` for web readiness |
+| `start [--wait SECONDS]` | A fresh start returns without waiting by default. Replacement and recovery starts default to a 120-second web and services check |
 | `stop` / `restart` | Stop/restart the container |
 | `backup --output DIR` | Back up a cleanly stopped local Podman instance and its directory volumes. Keep the unencrypted backup private |
 | `restore BACKUP --to DIR` | Verify a trusted backup and restore it to a separate directory. Use `--verify-only` to check the files alone |
 | `upgrade --image IMAGE --to DIR` | Start a copy on the requested local image and retain the original instance |
 | `rollback --config DIR/config.json` | Stop the upgrade copy and start the original. New writes stay in the copy |
-| `status` | Show container and image status |
-| `logs` | View container logs |
+| `status [--json]` | Inspect the container, web endpoint, image, mount mismatches and bridge state |
+| `logs [--tail N] [-f]` | Show the last 200 lines by default. Use `-f` to follow new output |
 | `sync-access` | Enable or disable automatic user-directory and ACL sync according to configuration |
-| `prepare-volume` | Register a writable directory volume and initialize a specified user's directory |
-| `doctor` | Check runtime, rootless mode, SELinux, volume records, compatibility layers and upload services |
+| `prepare-volume --mount /vol1 --user USER` | Register a writable directory volume and initialize a specified user's directory |
+| `doctor [--json]` | Check runtime, rootless mode, SELinux, volume records, compatibility layers and upload services |
 | `bridge` | Debug the system-status and volume metadata bridge; `--volumes-file` supplies directory-volume descriptors; managed mode is provisioned by `start` |
 | `compat` | Manually build, install, uninstall and inspect volume-semantics/permission shims |
 
